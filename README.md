@@ -1,5 +1,26 @@
 # LLM Wiki
 
+## Docker / browser edition
+
+Copy `.env.example` to `.env`, set a unique
+`LLM_WIKI_ADMIN_PASSWORD` of at least 12 characters, then run:
+
+```bash
+docker compose up --build -d
+```
+
+Open `http://localhost:8080`, or `http://<docker-host-ip>:8080` from
+another device on the LAN. Local models can run on the Docker host at
+`http://host.docker.internal:11434`, or on another machine such as
+`http://192.168.1.50:11434`. OpenAI-compatible servers can use an address
+such as `http://192.168.1.50:8000/v1`. Model addresses are resolved from
+inside the container.
+
+Projects and server settings persist under `./docker-data` by default.
+The browser edition supports project ZIP import/export, watches mounted
+project files for changes, and exposes `http://localhost:8080/health` for
+container health checks.
+
 <p align="center">
   <img src="logo.jpg" width="128" height="128" style="border-radius: 22%;" alt="LLM Wiki Logo">
 </p>

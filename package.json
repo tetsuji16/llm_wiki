@@ -7,6 +7,7 @@
     "dev": "vite",
     "typecheck": "tsc --build --pretty",
     "build": "npm run typecheck && vite build",
+    "build:web": "npm run typecheck && vite build --mode web && node scripts/copy-web-vendor.mjs",
     "build:desktop": "npm --prefix mcp-server ci && npm run mcp:build && npm run build",
     "preview": "vite preview",
     "test": "npm run test:mocks && npm run test:llm",

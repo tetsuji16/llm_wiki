@@ -1,6 +1,6 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import App from "./App";
+import App from "@/entry-app";
 import "./index.css";
 import "@/i18n";
 import { loadAndApplyTheme, watchSystemTheme } from "@/lib/theme";
@@ -16,9 +16,11 @@ function applyPlatformClass() {
 async function initApp() {
   try {
     applyPlatformClass();
-    await loadAndApplyTheme();
-    watchSystemTheme();
-
+    const webMode = import.meta.env.VITE_WEB_MODE === "true";
+    if (!webMode) {
+      await loadAndApplyTheme();
+      watchSystemTheme();
+    }
     ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
       <React.StrictMode>
         <App />

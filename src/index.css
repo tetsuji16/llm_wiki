@@ -5,6 +5,18 @@
 
 @custom-variant dark (&:is(.dark *));
 
+.wiki-web-markdown { line-height: 1.75; }
+.wiki-web-markdown h1 { margin: 0 0 .75em; font-size: 2rem; font-weight: 700; }
+.wiki-web-markdown h2 { margin: 1.5em 0 .6em; border-bottom: 1px solid var(--border); padding-bottom: .3em; font-size: 1.4rem; font-weight: 650; }
+.wiki-web-markdown h3 { margin: 1.25em 0 .5em; font-size: 1.15rem; font-weight: 650; }
+.wiki-web-markdown p, .wiki-web-markdown ul, .wiki-web-markdown ol { margin: .75em 0; }
+.wiki-web-markdown ul, .wiki-web-markdown ol { padding-left: 1.5rem; }
+.wiki-web-markdown a { color: oklch(.55 .2 250); text-decoration: underline; text-underline-offset: 2px; }
+.wiki-web-markdown pre { overflow: auto; border-radius: .6rem; background: var(--muted); padding: 1rem; }
+.wiki-web-markdown :not(pre) > code { border-radius: .3rem; background: var(--muted); padding: .12rem .35rem; }
+.wiki-web-markdown table { display: block; overflow-x: auto; border-collapse: collapse; }
+.wiki-web-markdown th, .wiki-web-markdown td { border: 1px solid var(--border); padding: .45rem .65rem; }
+
 /* Chat answers need stronger document hierarchy than compact tool output. Keep
    this scoped so wiki pages and generated artifact previews retain their own
    typography. */

@@ -1,5 +1,36 @@
 # LLM Wiki
 
+## Docker / ブラウザ版
+
+ブラウザ版は、Wikiと設定をLAN内のブラウザから利用し、Ollamaまたは
+OpenAI互換のローカルモデルへコンテナから接続します。
+
+```bash
+cp .env.example .env
+# .env の LLM_WIKI_ADMIN_PASSWORD を12文字以上の安全な値へ変更
+docker compose up --build -d
+```
+
+起動後、`http://localhost:8080`（別端末からは
+`http://<DockerホストのIP>:8080`）を開きます。既定ユーザー名は
+`admin`です。
+
+LLMがDockerホスト上のOllamaなら
+`http://host.docker.internal:11434`、LAN内の別マシンなら
+`http://192.168.1.50:11434`のように指定します。OpenAI互換サーバーは
+`http://192.168.1.50:8000/v1`のように設定し、Settingsで
+「OpenAI-compatible local server」を選択してください。アドレスは
+ブラウザではなく、コンテナから到達できる必要があります。
+
+プロジェクトは既定で`./docker-data/projects`、サーバー設定は
+`./docker-data/config`に保存されます。既存プロジェクトを使う場合は、
+その親ディレクトリを`LLM_WIKI_PROJECTS_DIR`に設定してください。
+ブラウザからのZIPインポート／エクスポートにも対応しています。
+コンテナ内で追加・変更されたWikiファイルは監視され、画面へ反映されます。
+
+稼働確認は`http://localhost:8080/health`で行えます。停止時は
+SIGTERMを受けてHTTP接続とファイル監視を安全に終了します。
+
 <p align="center">
   <img src="logo.jpg" width="128" height="128" style="border-radius: 22%;" alt="LLM Wiki Logo">
 </p>

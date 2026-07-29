@@ -11,11 +11,20 @@ const host = process.env.TAURI_DEV_HOST
 const pkgJson = JSON.parse(readFileSync(path.resolve(__dirname, "package.json"), "utf-8"))
 
 // https://vitejs.dev/config/
-export default defineConfig(async () => ({
+export default defineConfig(async ({ mode }) => ({
   plugins: [react(), tailwindcss()],
 
   resolve: {
-    alias: { "@": path.resolve(__dirname, "./src") },
+    alias: [
+      {
+        find: "@/entry-app",
+        replacement: path.resolve(
+          __dirname,
+          mode === "web" ? "./src/web/web-app-entry.ts" : "./src/entry-app.ts",
+        ),
+      },
+      { find: "@", replacement: path.resolve(__dirname, "./src") },
+    ],
   },
 
   define: {

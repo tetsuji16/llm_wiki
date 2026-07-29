@@ -90,7 +90,10 @@ pub async fn export_project_archive(
     .map_err(|error| format!("Project export task failed: {error}"))?
 }
 
-fn export_project_archive_inner(project_path: String, destination: String) -> Result<(), String> {
+pub(crate) fn export_project_archive_inner(
+    project_path: String,
+    destination: String,
+) -> Result<(), String> {
     if !Path::new(&project_path).is_absolute() || !Path::new(&destination).is_absolute() {
         return Err("Project and archive paths must be absolute".into());
     }
@@ -139,7 +142,7 @@ pub async fn import_project_archive(
     .map_err(|error| format!("Project import task failed: {error}"))?
 }
 
-fn import_project_archive_inner(
+pub(crate) fn import_project_archive_inner(
     archive_path: String,
     destination: String,
 ) -> Result<String, String> {
