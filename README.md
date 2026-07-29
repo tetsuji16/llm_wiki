@@ -21,6 +21,14 @@ The browser edition supports project ZIP import/export, watches mounted
 project files for changes, and exposes `http://localhost:8080/health` for
 container health checks.
 
+Administrators can add internal users with viewer, reviewer, editor, or
+administrator roles. Each chat answer shows its supporting Wiki pages and
+offers clear “correct” and “fix incorrect/outdated information” actions.
+Reviewers can select the affected source page, explain the issue, compare the
+current and corrected Markdown side by side, and apply the correction with
+optimistic conflict detection. File history and a project audit log preserve
+the original content, reviewer, reason, and resulting revision.
+
 <p align="center">
   <img src="logo.jpg" width="128" height="128" style="border-radius: 22%;" alt="LLM Wiki Logo">
 </p>

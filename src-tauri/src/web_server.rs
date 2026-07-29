@@ -27,6 +27,7 @@ use axum::{
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use tower_http::{
@@ -44,8 +45,7 @@ const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 struct WebState {
     projects_root: PathBuf,
     config_root: PathBuf,
-    password_hash: String,
-    admin_user: String,
+    users: Arc<Mutex<Vec<UserAccount>>>,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
     login_attempts: Arc<Mutex<HashMap<IpAddr, Vec<Instant>>>>,
     client: reqwest::Client,
@@ -56,6 +56,8 @@ struct WebState {
 #[derive(Clone)]
 struct Session {
     user: String,
+    display_name: String,
+    role: UserRole,
     csrf: String,
     expires_at: Instant,
 }
@@ -65,7 +67,58 @@ struct Session {
 struct SessionResponse {
     authenticated: bool,
     user: Option<String>,
+    display_name: Option<String>,
+    role: Option<UserRole>,
     csrf_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum UserRole {
+    Admin,
+    Editor,
+    Reviewer,
+    Viewer,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UserAccount {
+    username: String,
+    display_name: String,
+    role: UserRole,
+    password_hash: String,
+    active: bool,
+    created_at: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UserResponse {
+    username: String,
+    display_name: String,
+    role: UserRole,
+    active: bool,
+    created_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateUserRequest {
+    username: String,
+    display_name: String,
+    role: UserRole,
+    password: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateUserRequest {
+    display_name: String,
+    role: UserRole,
+    active: bool,
+    #[serde(default)]
+    password: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,6 +157,43 @@ struct WriteFileRequest {
 struct RestoreHistoryRequest {
     path: String,
     entry_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubmitChatFeedbackRequest {
+    verdict: String,
+    #[serde(default)]
+    path: String,
+    base_hash: String,
+    #[serde(default)]
+    question: String,
+    #[serde(default)]
+    answer_excerpt: String,
+    #[serde(default)]
+    correction_type: String,
+    #[serde(default)]
+    correction_summary: String,
+    #[serde(default)]
+    corrected_contents: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatFeedbackRecord {
+    id: String,
+    page_path: String,
+    verdict: String,
+    status: String,
+    reviewer: String,
+    reviewer_display_name: String,
+    question: String,
+    answer_excerpt: String,
+    correction_type: String,
+    correction_summary: String,
+    original_hash: String,
+    resulting_hash: String,
+    created_at: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,18 +264,7 @@ pub async fn run() -> Result<(), String> {
         .canonicalize()
         .map_err(|e| format!("resolve config root: {e}"))?;
 
-    let password = env::var("LLM_WIKI_ADMIN_PASSWORD")
-        .map_err(|_| "LLM_WIKI_ADMIN_PASSWORD is required".to_string())?;
-    if password.len() < 12 {
-        return Err("LLM_WIKI_ADMIN_PASSWORD must contain at least 12 characters".into());
-    }
-    let salt = SaltString::generate(&mut OsRng);
-    let password_hash = Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|e| format!("hash admin password: {e}"))?
-        .to_string();
-    fs::write(config_root.join("admin-password.argon2"), &password_hash)
-        .map_err(|e| format!("persist password hash: {e}"))?;
+    let users = load_or_bootstrap_users(&config_root)?;
 
     let timeout = env::var("LLM_WIKI_LLM_TIMEOUT_SECS")
         .ok()
@@ -195,8 +274,7 @@ pub async fn run() -> Result<(), String> {
     let state = WebState {
         projects_root,
         config_root,
-        password_hash,
-        admin_user: env::var("LLM_WIKI_ADMIN_USER").unwrap_or_else(|_| "admin".into()),
+        users: Arc::new(Mutex::new(users)),
         sessions: Arc::new(Mutex::new(HashMap::new())),
         login_attempts: Arc::new(Mutex::new(HashMap::new())),
         client: reqwest::Client::builder()
@@ -214,6 +292,8 @@ pub async fn run() -> Result<(), String> {
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
         .route("/auth/session", get(session))
+        .route("/users", get(list_users).post(create_user))
+        .route("/users/{username}", axum::routing::put(update_user))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/llm/models", get(llm_models))
         .route("/llm/test", post(llm_test))
@@ -228,6 +308,10 @@ pub async fn run() -> Result<(), String> {
         .route("/projects/{id}/links", get(page_links))
         .route("/projects/{id}/history", get(file_history))
         .route("/projects/{id}/history/restore", post(restore_history))
+        .route(
+            "/projects/{id}/feedback",
+            get(chat_feedback).post(submit_chat_feedback),
+        )
         .route("/projects/{id}/search", post(search))
         .route("/projects/{id}/ingest", post(ingest))
         .route(
@@ -351,14 +435,23 @@ async fn login(
     if !allow_login_attempt(&state, remote.ip()) {
         return api_error(StatusCode::TOO_MANY_REQUESTS, "Too many login attempts");
     }
-    let parsed = match PasswordHash::new(&state.password_hash) {
+    let account = state.users.lock().ok().and_then(|users| {
+        users
+            .iter()
+            .find(|user| user.username == request.username && user.active)
+            .cloned()
+    });
+    let Some(account) = account else {
+        return api_error(StatusCode::UNAUTHORIZED, "Invalid username or password");
+    };
+    let parsed = match PasswordHash::new(&account.password_hash) {
         Ok(value) => value,
         Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid password state"),
     };
     let password_ok = Argon2::default()
         .verify_password(request.password.as_bytes(), &parsed)
         .is_ok();
-    if request.username != state.admin_user || !password_ok {
+    if !password_ok {
         return api_error(StatusCode::UNAUTHORIZED, "Invalid username or password");
     }
     let session_id = Uuid::new_v4().to_string();
@@ -366,7 +459,9 @@ async fn login(
     state.sessions.lock().unwrap().insert(
         session_id.clone(),
         Session {
-            user: state.admin_user.clone(),
+            user: account.username.clone(),
+            display_name: account.display_name.clone(),
+            role: account.role,
             csrf: csrf.clone(),
             expires_at: Instant::now() + SESSION_TTL,
         },
@@ -377,7 +472,9 @@ async fn login(
     );
     let mut response = Json(SessionResponse {
         authenticated: true,
-        user: Some(state.admin_user),
+        user: Some(account.username),
+        display_name: Some(account.display_name),
+        role: Some(account.role),
         csrf_token: Some(csrf),
     })
     .into_response();
@@ -408,16 +505,141 @@ async fn session(State(state): State<WebState>, headers: HeaderMap) -> Response 
         Some((_, session)) => Json(SessionResponse {
             authenticated: true,
             user: Some(session.user),
+            display_name: Some(session.display_name),
+            role: Some(session.role),
             csrf_token: Some(session.csrf),
         })
         .into_response(),
         None => Json(SessionResponse {
             authenticated: false,
             user: None,
+            display_name: None,
+            role: None,
             csrf_token: None,
         })
         .into_response(),
     }
+}
+
+async fn list_users(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_roles(&state, &headers, &[UserRole::Admin]) {
+        return response;
+    }
+    let users = state.users.lock().unwrap();
+    Json(json!({
+        "users": users.iter().map(user_response).collect::<Vec<_>>()
+    }))
+    .into_response()
+}
+
+async fn create_user(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateUserRequest>,
+) -> Response {
+    if let Err(response) =
+        require_mutation_roles(&state, &headers, &[UserRole::Admin, UserRole::Editor])
+    {
+        return response;
+    }
+    let username = request.username.trim().to_lowercase();
+    let display_name = request.display_name.trim().to_string();
+    if !valid_username(&username) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Username must be 3-40 lowercase letters, numbers, dot, dash, or underscore",
+        );
+    }
+    if display_name.is_empty() || display_name.chars().count() > 80 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Display name must be 1-80 characters",
+        );
+    }
+    let password_hash = match hash_password(&request.password) {
+        Ok(value) => value,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
+    let mut users = state.users.lock().unwrap();
+    if users.iter().any(|user| user.username == username) {
+        return api_error(StatusCode::CONFLICT, "Username already exists");
+    }
+    let account = UserAccount {
+        username,
+        display_name,
+        role: request.role,
+        password_hash,
+        active: true,
+        created_at: chrono::Utc::now().timestamp_millis(),
+    };
+    users.push(account.clone());
+    if let Err(error) = save_users(&state.config_root, &users) {
+        users.pop();
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, error);
+    }
+    Json(user_response(&account)).into_response()
+}
+
+async fn update_user(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    AxumPath(username): AxumPath<String>,
+    Json(request): Json<UpdateUserRequest>,
+) -> Response {
+    if let Err(response) = require_mutation_roles(&state, &headers, &[UserRole::Admin]) {
+        return response;
+    }
+    let display_name = request.display_name.trim().to_string();
+    if display_name.is_empty() || display_name.chars().count() > 80 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Display name must be 1-80 characters",
+        );
+    }
+    let new_password_hash = if request.password.is_empty() {
+        None
+    } else {
+        match hash_password(&request.password) {
+            Ok(value) => Some(value),
+            Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+        }
+    };
+    let mut users = state.users.lock().unwrap();
+    let Some(index) = users.iter().position(|user| user.username == username) else {
+        return api_error(StatusCode::NOT_FOUND, "User not found");
+    };
+    let would_remove_admin = users[index].role == UserRole::Admin
+        && users[index].active
+        && (request.role != UserRole::Admin || !request.active);
+    if would_remove_admin
+        && users
+            .iter()
+            .filter(|user| user.username != username && user.active && user.role == UserRole::Admin)
+            .count()
+            == 0
+    {
+        return api_error(
+            StatusCode::CONFLICT,
+            "At least one active administrator is required",
+        );
+    }
+    let previous = users[index].clone();
+    users[index].display_name = display_name;
+    users[index].role = request.role;
+    users[index].active = request.active;
+    if let Some(password_hash) = new_password_hash {
+        users[index].password_hash = password_hash;
+    }
+    if let Err(error) = save_users(&state.config_root, &users) {
+        users[index] = previous;
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, error);
+    }
+    let updated = users[index].clone();
+    drop(users);
+    if let Ok(mut sessions) = state.sessions.lock() {
+        sessions.retain(|_, session| session.user != updated.username);
+    }
+    Json(user_response(&updated)).into_response()
 }
 
 async fn projects(State(state): State<WebState>, headers: HeaderMap) -> Response {
@@ -435,7 +657,9 @@ async fn create_project(
     headers: HeaderMap,
     Json(request): Json<CreateProjectRequest>,
 ) -> Response {
-    if let Err(response) = require_mutation(&state, &headers) {
+    if let Err(response) =
+        require_mutation_roles(&state, &headers, &[UserRole::Admin, UserRole::Editor])
+    {
         return response;
     }
     let name = request.name.trim();
@@ -494,7 +718,7 @@ async fn export_project(
             return api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Project export task failed: {error}"),
-            )
+            );
         }
     }
     let bytes = match tokio::fs::read(&temporary).await {
@@ -524,7 +748,9 @@ async fn import_project(
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
-    if let Err(response) = require_mutation(&state, &headers) {
+    if let Err(response) =
+        require_mutation_roles(&state, &headers, &[UserRole::Admin, UserRole::Editor])
+    {
         return response;
     }
     let mut name = String::new();
@@ -660,7 +886,9 @@ async fn write_file(
     AxumPath(id): AxumPath<String>,
     Json(request): Json<WriteFileRequest>,
 ) -> Response {
-    if let Err(response) = require_mutation(&state, &headers) {
+    if let Err(response) =
+        require_mutation_roles(&state, &headers, &[UserRole::Admin, UserRole::Editor])
+    {
         return response;
     }
     let project = match resolve_project(&state, &id) {
@@ -745,7 +973,9 @@ async fn restore_history(
     AxumPath(id): AxumPath<String>,
     Json(request): Json<RestoreHistoryRequest>,
 ) -> Response {
-    if let Err(response) = require_mutation(&state, &headers) {
+    if let Err(response) =
+        require_mutation_roles(&state, &headers, &[UserRole::Admin, UserRole::Editor])
+    {
         return response;
     }
     let project = match resolve_project(&state, &id) {
@@ -764,16 +994,180 @@ async fn restore_history(
     .await
     {
         Ok(contents) => {
-            emit_event(
-                &state,
-                &id,
-                "file.changed",
-                json!({"path": request.path}),
-            );
+            emit_event(&state, &id, "file.changed", json!({"path": request.path}));
             Json(json!({"contents": contents})).into_response()
         }
         Err(error) => api_error(StatusCode::BAD_REQUEST, error),
     }
+}
+
+async fn chat_feedback(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if require_auth(&state, &headers).is_err() {
+        return api_error(StatusCode::UNAUTHORIZED, "Authentication required");
+    }
+    let project = match resolve_project(&state, &id) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let path = query.get("path").map(|value| value.as_str()).unwrap_or("");
+    let current_hash = if path.is_empty() {
+        String::new()
+    } else {
+        let file = match safe_existing_join(&project, path) {
+            Ok(value) => value,
+            Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+        };
+        match fs::read_to_string(file) {
+            Ok(contents) => content_hash(&contents),
+            Err(error) => return api_error(StatusCode::BAD_REQUEST, error.to_string()),
+        }
+    };
+    match load_chat_feedback(&project) {
+        Ok(mut records) => {
+            if !path.is_empty() {
+                records.retain(|record| record.page_path == path);
+            }
+            records.reverse();
+            Json(json!({"currentHash": current_hash, "records": records})).into_response()
+        }
+        Err(error) => api_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+async fn submit_chat_feedback(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(request): Json<SubmitChatFeedbackRequest>,
+) -> Response {
+    let reviewer = match require_mutation_roles(
+        &state,
+        &headers,
+        &[UserRole::Admin, UserRole::Editor, UserRole::Reviewer],
+    ) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if !matches!(request.verdict.as_str(), "correct" | "incorrect") {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Verdict must be correct or incorrect",
+        );
+    }
+    if request.question.chars().count() > 10_000
+        || request.answer_excerpt.chars().count() > 20_000
+        || request.correction_summary.chars().count() > 4_000
+    {
+        return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Feedback text is too long");
+    }
+    let project = match resolve_project(&state, &id) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let mut record = ChatFeedbackRecord {
+        id: Uuid::new_v4().to_string(),
+        page_path: request.path.clone(),
+        verdict: request.verdict.clone(),
+        status: "confirmed".into(),
+        reviewer: reviewer.user,
+        reviewer_display_name: reviewer.display_name,
+        question: request.question.trim().to_string(),
+        answer_excerpt: request.answer_excerpt.trim().to_string(),
+        correction_type: request.correction_type.trim().to_string(),
+        correction_summary: request.correction_summary.trim().to_string(),
+        original_hash: String::new(),
+        resulting_hash: String::new(),
+        created_at: chrono::Utc::now().timestamp_millis(),
+    };
+    if request.verdict == "incorrect" {
+        let normalized = request.path.replace('\\', "/");
+        if !normalized.starts_with("wiki/") || !normalized.ends_with(".md") {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "A Markdown page under wiki/ must be selected",
+            );
+        }
+        if !matches!(
+            request.correction_type.as_str(),
+            "typo" | "outdated" | "incorrect" | "missing-context" | "other"
+        ) {
+            return api_error(StatusCode::BAD_REQUEST, "Select a correction type");
+        }
+        if record.correction_summary.is_empty() {
+            return api_error(StatusCode::BAD_REQUEST, "Explain what is wrong");
+        }
+        if request.corrected_contents.trim().is_empty()
+            || request.corrected_contents.len() > 1024 * 1024
+        {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "Corrected Wiki content must be between 1 byte and 1 MB",
+            );
+        }
+        let file = match safe_existing_join(&project, &request.path) {
+            Ok(value) => value,
+            Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+        };
+        let current = match fs::read_to_string(&file) {
+            Ok(value) => value,
+            Err(error) => return api_error(StatusCode::BAD_REQUEST, error.to_string()),
+        };
+        let current_hash = content_hash(&current);
+        if request.base_hash != current_hash {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "この回答の生成後にWikiページが更新されています。最新内容を読み直してから修正してください。",
+                    "currentHash": current_hash,
+                })),
+            )
+                .into_response();
+        }
+        if current == request.corrected_contents {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "The corrected Wiki page is unchanged",
+            );
+        }
+        if let Err(error) = commands::fs::write_file_atomic(
+            file.to_string_lossy().into_owned(),
+            request.corrected_contents.clone(),
+        )
+        .await
+        {
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, error);
+        }
+        record.status = "applied".into();
+        record.original_hash = current_hash;
+        record.resulting_hash = content_hash(&request.corrected_contents);
+    }
+    let mut records = match load_chat_feedback(&project) {
+        Ok(value) => value,
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
+    records.push(record.clone());
+    if records.len() > 2_000 {
+        records.drain(..records.len() - 2_000);
+    }
+    if let Err(error) = save_chat_feedback(&project, &records) {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, error);
+    }
+    emit_event(
+        &state,
+        &id,
+        if request.verdict == "incorrect" {
+            "feedback.correction_applied"
+        } else {
+            "feedback.confirmed"
+        },
+        json!({"record": record}),
+    );
+    Json(json!({"record": record})).into_response()
 }
 
 async fn search(
@@ -810,7 +1204,9 @@ async fn ingest(
     AxumPath(id): AxumPath<String>,
     Json(request): Json<IngestRequest>,
 ) -> Response {
-    if let Err(response) = require_mutation(&state, &headers) {
+    if let Err(response) =
+        require_mutation_roles(&state, &headers, &[UserRole::Admin, UserRole::Editor])
+    {
         return response;
     }
     if !request.path.replace('\\', "/").starts_with("raw/sources/") {
@@ -911,7 +1307,7 @@ async fn upload(
     AxumPath(id): AxumPath<String>,
     mut multipart: Multipart,
 ) -> Response {
-    if let Err(response) = require_mutation(&state, &headers) {
+    if let Err(response) = require_mutation_roles(&state, &headers, &[UserRole::Admin]) {
         return response;
     }
     let project = match resolve_project(&state, &id) {
@@ -1090,8 +1486,8 @@ async fn asset(
 }
 
 async fn get_settings(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    if require_auth(&state, &headers).is_err() {
-        return api_error(StatusCode::UNAUTHORIZED, "Authentication required");
+    if let Err(response) = require_roles(&state, &headers, &[UserRole::Admin]) {
+        return response;
     }
     let mut settings = load_settings(&state);
     settings.llm_api_key.clear();
@@ -1103,7 +1499,7 @@ async fn put_settings(
     headers: HeaderMap,
     Json(mut settings): Json<ServerSettings>,
 ) -> Response {
-    if let Err(response) = require_mutation(&state, &headers) {
+    if let Err(response) = require_mutation_roles(&state, &headers, &[UserRole::Admin]) {
         return response;
     }
     if !matches!(
@@ -1129,8 +1525,8 @@ async fn put_settings(
 }
 
 async fn llm_models(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    if require_auth(&state, &headers).is_err() {
-        return api_error(StatusCode::UNAUTHORIZED, "Authentication required");
+    if let Err(response) = require_roles(&state, &headers, &[UserRole::Admin]) {
+        return response;
     }
     let settings = load_settings(&state);
     match fetch_models(&state, &settings).await {
@@ -1140,7 +1536,7 @@ async fn llm_models(State(state): State<WebState>, headers: HeaderMap) -> Respon
 }
 
 async fn llm_test(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_mutation(&state, &headers) {
+    if let Err(response) = require_mutation_roles(&state, &headers, &[UserRole::Admin]) {
         return response;
     }
     let settings = load_settings(&state);
@@ -1235,6 +1631,37 @@ fn require_mutation(state: &WebState, headers: &HeaderMap) -> Result<Session, Re
     }
     if !valid_csrf(headers, &session) {
         return Err(api_error(StatusCode::FORBIDDEN, "Invalid CSRF token"));
+    }
+    Ok(session)
+}
+
+fn require_roles(
+    state: &WebState,
+    headers: &HeaderMap,
+    allowed: &[UserRole],
+) -> Result<Session, Response> {
+    let session = require_auth(state, headers)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Authentication required"))?;
+    if !allowed.contains(&session.role) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "Your account does not have permission for this action",
+        ));
+    }
+    Ok(session)
+}
+
+fn require_mutation_roles(
+    state: &WebState,
+    headers: &HeaderMap,
+    allowed: &[UserRole],
+) -> Result<Session, Response> {
+    let session = require_mutation(state, headers)?;
+    if !allowed.contains(&session.role) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "Your account does not have permission for this action",
+        ));
     }
     Ok(session)
 }
@@ -1418,6 +1845,130 @@ fn valid_project_name(name: &str) -> bool {
             .any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
 }
 
+fn users_path(config_root: &Path) -> PathBuf {
+    config_root.join("users.json")
+}
+
+fn hash_password(password: &str) -> Result<String, String> {
+    if password.chars().count() < 12 {
+        return Err("Password must contain at least 12 characters".into());
+    }
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|value| value.to_string())
+        .map_err(|error| format!("Hash password: {error}"))
+}
+
+fn load_or_bootstrap_users(config_root: &Path) -> Result<Vec<UserAccount>, String> {
+    let path = users_path(config_root);
+    if path.is_file() {
+        let raw = fs::read_to_string(&path).map_err(|error| format!("Read users: {error}"))?;
+        let users: Vec<UserAccount> =
+            serde_json::from_str(&raw).map_err(|error| format!("Parse users: {error}"))?;
+        if users
+            .iter()
+            .any(|user| user.active && user.role == UserRole::Admin)
+        {
+            return Ok(users);
+        }
+        return Err("users.json must contain at least one active administrator".into());
+    }
+    let username = env::var("LLM_WIKI_ADMIN_USER")
+        .unwrap_or_else(|_| "admin".into())
+        .trim()
+        .to_lowercase();
+    if !valid_username(&username) {
+        return Err("LLM_WIKI_ADMIN_USER is not a valid username".into());
+    }
+    let password = env::var("LLM_WIKI_ADMIN_PASSWORD")
+        .map_err(|_| "LLM_WIKI_ADMIN_PASSWORD is required on first startup".to_string())?;
+    let users = vec![UserAccount {
+        display_name: username.clone(),
+        username,
+        role: UserRole::Admin,
+        password_hash: hash_password(&password)?,
+        active: true,
+        created_at: chrono::Utc::now().timestamp_millis(),
+    }];
+    save_users(config_root, &users)?;
+    Ok(users)
+}
+
+fn save_users(config_root: &Path, users: &[UserAccount]) -> Result<(), String> {
+    let temporary = config_root.join("users.json.tmp");
+    fs::write(
+        &temporary,
+        serde_json::to_vec_pretty(users).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| format!("Write users: {error}"))?;
+    let path = users_path(config_root);
+    fs::rename(temporary, &path).map_err(|error| format!("Save users: {error}"))?;
+    set_private_file_permissions(&path)
+}
+
+#[cfg(unix)]
+fn set_private_file_permissions(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|error| format!("Protect {}: {error}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_private_file_permissions(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn valid_username(username: &str) -> bool {
+    (3..=40).contains(&username.len())
+        && username.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || matches!(character, '.' | '-' | '_')
+        })
+}
+
+fn user_response(user: &UserAccount) -> UserResponse {
+    UserResponse {
+        username: user.username.clone(),
+        display_name: user.display_name.clone(),
+        role: user.role,
+        active: user.active,
+        created_at: user.created_at,
+    }
+}
+
+fn content_hash(contents: &str) -> String {
+    format!("{:x}", Sha256::digest(contents.as_bytes()))
+}
+
+fn chat_feedback_path(project: &Path) -> PathBuf {
+    project.join(".llm-wiki/reviews/chat-feedback.json")
+}
+
+fn load_chat_feedback(project: &Path) -> Result<Vec<ChatFeedbackRecord>, String> {
+    let path = chat_feedback_path(project);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    fs::read_to_string(path)
+        .map_err(|error| error.to_string())
+        .and_then(|raw| serde_json::from_str(&raw).map_err(|error| error.to_string()))
+}
+
+fn save_chat_feedback(project: &Path, records: &[ChatFeedbackRecord]) -> Result<(), String> {
+    let path = chat_feedback_path(project);
+    let parent = path.parent().ok_or("Invalid feedback storage path")?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let temporary = parent.join("chat-feedback.json.tmp");
+    fs::write(
+        &temporary,
+        serde_json::to_vec_pretty(records).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    fs::rename(temporary, path).map_err(|error| error.to_string())
+}
+
 fn settings_path(state: &WebState) -> PathBuf {
     state.config_root.join("server.json")
 }
@@ -1436,7 +1987,9 @@ fn save_settings(state: &WebState, settings: &ServerSettings) -> Result<(), Stri
         serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    fs::rename(temporary, settings_path(state)).map_err(|e| e.to_string())
+    let path = settings_path(state);
+    fs::rename(temporary, &path).map_err(|e| e.to_string())?;
+    set_private_file_permissions(&path)
 }
 
 async fn fetch_models(state: &WebState, settings: &ServerSettings) -> Result<Vec<String>, String> {
@@ -1601,5 +2154,42 @@ mod tests {
         assert_eq!(parse_range("bytes=90-", 100), Some((90, 99)));
         assert_eq!(parse_range("bytes=-10", 100), Some((90, 99)));
         assert_eq!(parse_range("bytes=100-", 100), None);
+    }
+
+    #[test]
+    fn validates_internal_usernames_and_passwords() {
+        assert!(valid_username("reviewer_01"));
+        assert!(!valid_username("Admin"));
+        assert!(!valid_username("../admin"));
+        let hash = hash_password("a-strong-test-password").unwrap();
+        let parsed = PasswordHash::new(&hash).unwrap();
+        assert!(Argon2::default()
+            .verify_password("a-strong-test-password".as_bytes(), &parsed)
+            .is_ok());
+        assert!(hash_password("short").is_err());
+    }
+
+    #[test]
+    fn persists_chat_feedback_audit_records() {
+        let project = env::temp_dir().join(format!("llm-wiki-feedback-{}", Uuid::new_v4()));
+        fs::create_dir_all(project.join(".llm-wiki")).unwrap();
+        let record = ChatFeedbackRecord {
+            id: "review-1".into(),
+            page_path: "wiki/index.md".into(),
+            verdict: "incorrect".into(),
+            status: "applied".into(),
+            reviewer: "expert".into(),
+            reviewer_display_name: "Expert User".into(),
+            question: "What is the policy?".into(),
+            answer_excerpt: "Old answer".into(),
+            correction_type: "outdated".into(),
+            correction_summary: "The policy changed".into(),
+            original_hash: content_hash("old"),
+            resulting_hash: content_hash("new"),
+            created_at: 1,
+        };
+        save_chat_feedback(&project, std::slice::from_ref(&record)).unwrap();
+        assert_eq!(load_chat_feedback(&project).unwrap()[0].id, record.id);
+        let _ = fs::remove_dir_all(project);
     }
 }
