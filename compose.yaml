@@ -9,6 +9,7 @@ services:
     environment:
       LLM_WIKI_ADMIN_USER: "${LLM_WIKI_ADMIN_USER:-admin}"
       LLM_WIKI_ADMIN_PASSWORD: "${LLM_WIKI_ADMIN_PASSWORD:?Set LLM_WIKI_ADMIN_PASSWORD in .env}"
+      LLM_WIKI_LLM_PROVIDER: "${LLM_WIKI_LLM_PROVIDER:-ollama}"
       LLM_WIKI_LLM_BASE_URL: "${LLM_WIKI_LLM_BASE_URL:-http://host.docker.internal:11434}"
       LLM_WIKI_LLM_MODEL: "${LLM_WIKI_LLM_MODEL:-}"
       LLM_WIKI_LLM_API_KEY: "${LLM_WIKI_LLM_API_KEY:-}"

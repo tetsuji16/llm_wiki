@@ -44,7 +44,7 @@ export interface WebFileNode {
 }
 
 export interface WebSettings {
-  llmProvider: "ollama" | "openai-compatible"
+  llmProvider: "ollama" | "openai-compatible" | "openrouter"
   llmBaseUrl: string
   llmModel: string
   llmApiKey: string

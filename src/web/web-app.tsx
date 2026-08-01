@@ -647,13 +647,13 @@ function SettingsView() {
     try { setModels(await getModels()) } catch (reason) { setStatus(reason instanceof Error ? reason.message : String(reason)) }
   }
   return <div className="h-full overflow-auto p-8"><div className="mx-auto max-w-2xl">
-    <h1 className="text-2xl font-semibold">Local model setup</h1>
-    <p className="mt-2 text-sm text-muted-foreground">The address is resolved from inside the container. Use a LAN IP such as http://192.168.1.50:11434, or host.docker.internal for a model running on the Docker host.</p>
+    <h1 className="text-2xl font-semibold">LLM setup</h1>
+    <p className="mt-2 text-sm text-muted-foreground">The address is resolved from inside the container. Use a LAN IP such as http://192.168.1.50:11434, or host.docker.internal for a model running on the Docker host. OpenRouter uses https://openrouter.ai/api/v1 and requires an API key.</p>
     <div className="mt-7 space-y-5 rounded-xl border bg-card p-6">
-      <Field label="Protocol"><select value={settings.llmProvider} onChange={(e) => setSettings({ ...settings, llmProvider: e.target.value as WebSettings["llmProvider"] })} className="w-full rounded-lg border bg-background px-3 py-2"><option value="ollama">Ollama</option><option value="openai-compatible">OpenAI-compatible local server</option></select></Field>
-      <Field label="Base URL"><input value={settings.llmBaseUrl} onChange={(e) => setSettings({ ...settings, llmBaseUrl: e.target.value })} className="w-full rounded-lg border bg-background px-3 py-2" /></Field>
+      <Field label="Protocol"><select value={settings.llmProvider} onChange={(e) => setSettings({ ...settings, llmProvider: e.target.value as WebSettings["llmProvider"] })} className="w-full rounded-lg border bg-background px-3 py-2"><option value="ollama">Ollama</option><option value="openai-compatible">OpenAI-compatible server</option><option value="openrouter">OpenRouter</option></select></Field>
+      <Field label={settings.llmProvider === "openrouter" ? "Base URL (https://openrouter.ai/api/v1)" : "Base URL"}><input value={settings.llmBaseUrl} onChange={(e) => setSettings({ ...settings, llmBaseUrl: e.target.value })} className="w-full rounded-lg border bg-background px-3 py-2" /></Field>
       <Field label="Model"><input list="local-models" value={settings.llmModel} onChange={(e) => setSettings({ ...settings, llmModel: e.target.value })} className="w-full rounded-lg border bg-background px-3 py-2" /><datalist id="local-models">{models.map((model) => <option key={model} value={model} />)}</datalist></Field>
-      <Field label="API key (optional)"><input type="password" value={settings.llmApiKey} onChange={(e) => setSettings({ ...settings, llmApiKey: e.target.value })} placeholder="Leave empty to keep the saved key" className="w-full rounded-lg border bg-background px-3 py-2" /></Field>
+      <Field label={settings.llmProvider === "openrouter" ? "OpenRouter API key" : "API key (optional)"}><input type="password" value={settings.llmApiKey} onChange={(e) => setSettings({ ...settings, llmApiKey: e.target.value })} placeholder={settings.llmProvider === "openrouter" ? "Required (leave blank to keep the saved key)" : "Leave empty to keep the saved key"} className="w-full rounded-lg border bg-background px-3 py-2" /></Field>
       <div className="flex gap-2"><button onClick={saveAndTest} className="rounded-lg bg-primary px-4 py-2 text-primary-foreground">Save & test</button><button onClick={refreshModels} className="flex items-center gap-2 rounded-lg border px-4 py-2 hover:bg-accent"><RefreshCw size={15} />Models</button></div>
       {status && <p className="text-sm text-muted-foreground">{status}</p>}
     </div>

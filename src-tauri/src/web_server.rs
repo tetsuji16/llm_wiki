@@ -220,7 +220,7 @@ struct ServerSettings {
 impl Default for ServerSettings {
     fn default() -> Self {
         Self {
-            llm_provider: "ollama".into(),
+            llm_provider: env::var("LLM_WIKI_LLM_PROVIDER").unwrap_or_else(|_| "ollama".into()),
             llm_base_url: env::var("LLM_WIKI_LLM_BASE_URL")
                 .unwrap_or_else(|_| "http://host.docker.internal:11434".into()),
             llm_model: env::var("LLM_WIKI_LLM_MODEL").unwrap_or_default(),
@@ -1509,7 +1509,7 @@ async fn put_settings(
     }
     if !matches!(
         settings.llm_provider.as_str(),
-        "ollama" | "openai-compatible"
+        "ollama" | "openai-compatible" | "openrouter"
     ) {
         return api_error(StatusCode::BAD_REQUEST, "Unsupported LLM provider");
     }
@@ -1519,6 +1519,9 @@ async fn put_settings(
     };
     if settings.llm_api_key.is_empty() {
         settings.llm_api_key = load_settings(&state).llm_api_key;
+    }
+    if settings.llm_provider == "openrouter" && settings.llm_api_key.trim().is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "An OpenRouter API key is required");
     }
     match save_settings(&state, &settings) {
         Ok(()) => {
@@ -1579,13 +1582,13 @@ async fn call_local_llm(
     if model.trim().is_empty() {
         return Err("Select an LLM model first".into());
     }
+    if settings.llm_provider == "openrouter" && settings.llm_api_key.trim().is_empty() {
+        return Err("An OpenRouter API key is required".into());
+    }
     // Settings may originate from environment variables or a hand-edited JSON
     // file, so validate again immediately before sending prompt content.
     let base = normalize_http_url(&settings.llm_base_url)?;
-    let url = format!(
-        "{}/v1/chat/completions",
-        base.trim_end_matches('/').trim_end_matches("/v1")
-    );
+    let url = llm_chat_url(&settings.llm_provider, &base);
     let mut builder = state.client.post(url).json(&json!({
         "model": model,
         "messages": messages,
@@ -1998,6 +2001,9 @@ fn save_settings(state: &WebState, settings: &ServerSettings) -> Result<(), Stri
 }
 
 async fn fetch_models(state: &WebState, settings: &ServerSettings) -> Result<Vec<String>, String> {
+    if settings.llm_provider == "openrouter" && settings.llm_api_key.trim().is_empty() {
+        return Err("An OpenRouter API key is required".into());
+    }
     let base = normalize_http_url(&settings.llm_base_url)?;
     let url = if settings.llm_provider == "ollama" {
         format!(
@@ -2042,6 +2048,17 @@ fn normalize_http_url(value: &str) -> Result<String, String> {
         return Err("LLM URL must be an absolute http:// or https:// URL".into());
     }
     Ok(trimmed.to_string())
+}
+
+fn llm_chat_url(provider: &str, base: &str) -> String {
+    if provider == "openrouter" {
+        format!("{}/chat/completions", base.trim_end_matches('/'))
+    } else {
+        format!(
+            "{}/v1/chat/completions",
+            base.trim_end_matches('/').trim_end_matches("/v1")
+        )
+    }
 }
 
 fn safe_slug(value: &str) -> String {
@@ -2152,6 +2169,18 @@ mod tests {
         assert!(normalize_http_url("https://api.openai.com/v1").is_ok());
         assert!(normalize_http_url("https://ollama.com").is_ok());
         assert!(normalize_http_url("http://8.8.8.8:11434").is_ok());
+    }
+
+    #[test]
+    fn openrouter_uses_its_api_v1_chat_path_once() {
+        assert_eq!(
+            llm_chat_url("openrouter", "https://openrouter.ai/api/v1"),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
+        assert_eq!(
+            llm_chat_url("openai-compatible", "http://192.168.1.50:8000/v1"),
+            "http://192.168.1.50:8000/v1/chat/completions"
+        );
     }
 
     #[test]
