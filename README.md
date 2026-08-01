@@ -16,6 +16,10 @@ another device on the LAN. Local models can run on the Docker host at
 such as `http://192.168.1.50:8000/v1`. Model addresses are resolved from
 inside the container.
 
+For a LAN model, add its IP address to `LLM_WIKI_NO_PROXY` in `.env`.
+Compose clears proxy variables in the application container, and the server
+does not follow redirects for prompt-bearing LLM requests.
+
 Projects and server settings persist under `./docker-data` by default.
 The browser edition supports project ZIP import/export, watches mounted
 project files for changes, and exposes `http://localhost:8080/health` for

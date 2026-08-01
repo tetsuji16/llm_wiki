@@ -22,6 +22,10 @@ LLMがDockerホスト上のOllamaなら
 「OpenAI-compatible local server」を選択してください。アドレスは
 ブラウザではなく、コンテナから到達できる必要があります。
 
+社内LANのモデルIPは`.env`の`LLM_WIKI_NO_PROXY`にも追加してください。
+Composeはアプリコンテナ内のプロキシ環境変数を空にし、プロンプトを含む
+LLMリクエストはリダイレクトを追従しません。
+
 プロジェクトは既定で`./docker-data/projects`、サーバー設定は
 `./docker-data/config`に保存されます。既存プロジェクトを使う場合は、
 その親ディレクトリを`LLM_WIKI_PROJECTS_DIR`に設定してください。

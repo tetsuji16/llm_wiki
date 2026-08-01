@@ -15,6 +15,16 @@ services:
       LLM_WIKI_LLM_TIMEOUT_SECS: "${LLM_WIKI_LLM_TIMEOUT_SECS:-120}"
       LLM_WIKI_EMBEDDING_BASE_URL: "${LLM_WIKI_EMBEDDING_BASE_URL:-http://host.docker.internal:11434/v1/embeddings}"
       LLM_WIKI_EMBEDDING_MODEL: "${LLM_WIKI_EMBEDDING_MODEL:-}"
+      # Never send LAN model traffic through a corporate HTTP proxy. The Rust
+      # LLM client also disables proxies, while these cover child processes.
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      ALL_PROXY: ""
+      http_proxy: ""
+      https_proxy: ""
+      all_proxy: ""
+      NO_PROXY: "${LLM_WIKI_NO_PROXY:-localhost,127.0.0.1,::1,host.docker.internal}"
+      no_proxy: "${LLM_WIKI_NO_PROXY:-localhost,127.0.0.1,::1,host.docker.internal}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
