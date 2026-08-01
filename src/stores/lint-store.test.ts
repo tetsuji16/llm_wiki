@@ -151,3 +151,17 @@ describe("lint-store clearItems", () => {
     expect(() => useLintStore.getState().clearItems()).not.toThrow()
   })
 })
+
+describe("lint-store memory cap", () => {
+  it("addItems truncates to keep memory bounded on huge wikis", () => {
+    // 2050 items, well above MAX_LINT_ITEMS (2000). Newest items survive.
+    const results = Array.from({ length: 2050 }, (_, i) =>
+      makeLintResult({ page: `p-${i}.md` })
+    )
+    useLintStore.getState().addItems(results)
+    const items = useLintStore.getState().items
+    expect(items.length).toBeLessThanOrEqual(2000)
+    // The newest item must be retained (FIFO eviction).
+    expect(items[items.length - 1].page).toBe("p-2049.md")
+  })
+})

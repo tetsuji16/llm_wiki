@@ -16,10 +16,26 @@ another device on the LAN. Local models can run on the Docker host at
 such as `http://192.168.1.50:8000/v1`. Model addresses are resolved from
 inside the container.
 
+For a LAN model, add its IP address to `LLM_WIKI_NO_PROXY` in `.env`.
+Compose clears proxy variables in the application container, and the server
+does not follow redirects for prompt-bearing LLM requests.
+
+OpenRouter is also available in Settings. Select **OpenRouter**, use
+`https://openrouter.ai/api/v1` as the base URL, choose a model, and set its
+API key. It uses the OpenAI-compatible chat and model APIs.
+
 Projects and server settings persist under `./docker-data` by default.
 The browser edition supports project ZIP import/export, watches mounted
 project files for changes, and exposes `http://localhost:8080/health` for
 container health checks.
+
+Administrators can add internal users with viewer, reviewer, editor, or
+administrator roles. Each chat answer shows its supporting Wiki pages and
+offers clear “correct” and “fix incorrect/outdated information” actions.
+Reviewers can select the affected source page, explain the issue, compare the
+current and corrected Markdown side by side, and apply the correction with
+optimistic conflict detection. File history and a project audit log preserve
+the original content, reviewer, reason, and resulting revision.
 
 <p align="center">
   <img src="logo.jpg" width="128" height="128" style="border-radius: 22%;" alt="LLM Wiki Logo">

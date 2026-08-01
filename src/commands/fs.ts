@@ -50,7 +50,6 @@ export interface ListDirectoryOptions {
 // accidental in-place mutations do not leak across concurrent waiters.
 interface PendingListDirectory {
   request: Promise<FileNode[]>
-  shared: boolean
 }
 
 const pendingListDirectory = new Map<string, PendingListDirectory>()
@@ -73,10 +72,12 @@ export async function listDirectory(
   const includeHidden = options.includeHidden ?? false
   const maxDepth = options.maxDepth
   const requestKey = JSON.stringify([path, includeHidden, maxDepth ?? null])
-  const pending = pendingListDirectory.get(requestKey)
-  if (pending) {
-    pending.shared = true
-    return pending.request.then(cloneFileNodes)
+
+  // Check for existing in-flight request atomically
+  const existing = pendingListDirectory.get(requestKey)
+  if (existing) {
+    // Return a cloned copy to prevent mutation of shared result
+    return existing.request.then(cloneFileNodes)
   }
 
   const request = invoke<FileNode[]>("list_directory", {
@@ -86,9 +87,10 @@ export async function listDirectory(
   }).finally(() => {
     pendingListDirectory.delete(requestKey)
   })
-  const entry: PendingListDirectory = { request, shared: false }
-  pendingListDirectory.set(requestKey, entry)
-  return request.then((nodes) => (entry.shared ? cloneFileNodes(nodes) : nodes))
+
+  // Store BEFORE returning so concurrent callers see it
+  pendingListDirectory.set(requestKey, { request })
+  return request.then((nodes) => cloneFileNodes(nodes))
 }
 
 export async function copyFile(

@@ -1,6 +1,7 @@
 import { create } from "zustand"
 import type { LintResult } from "@/lib/lint"
 
+const MAX_LINT_ITEMS = 2000
 export interface LintItem {
   id: string
   type: LintResult["type"]
@@ -40,6 +41,20 @@ function syncCounterFromItems(items: readonly LintItem[]): void {
   }
 }
 
+function capLintItems(items: LintItem[]): LintItem[] {
+  if (items.length <= MAX_LINT_ITEMS) return items
+
+  // Lint items have no resolved state. Preserve warnings first, then retain
+  // the newest informational items in the remaining space.
+  const warnings = items.filter((item) => item.severity === "warning")
+  const infoSlots = Math.max(0, MAX_LINT_ITEMS - warnings.length)
+  const keep = new Set([
+    ...warnings.slice(-MAX_LINT_ITEMS).map((item) => item.id),
+    ...items.filter((item) => item.severity !== "warning").slice(-infoSlots).map((item) => item.id),
+  ])
+  return items.filter((item) => keep.has(item.id))
+}
+
 interface LintState {
   items: LintItem[]
   setItems: (items: LintItem[]) => void
@@ -56,13 +71,14 @@ export const useLintStore = create<LintState>((set) => ({
 
   setItems: (items) => {
     syncCounterFromItems(items)
-    set({ items })
+    set({ items: capLintItems(items) })
   },
 
   addItems: (results) =>
-    set((state) => ({
-      items: [...state.items, ...results.map(lintResultToItem)],
-    })),
+    set((state) => {
+      const newItems = results.map(lintResultToItem)
+      return { items: capLintItems(state.items.concat(newItems)) }
+    }),
 
   removeItem: (id) =>
     set((state) => ({

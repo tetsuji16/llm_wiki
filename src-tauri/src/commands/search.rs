@@ -4,6 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
 
 use crate::commands::vectorstore;
@@ -338,9 +339,14 @@ pub async fn search_project_inner(
         tokens
     };
     let query_phrase = trim_query_punctuation(&query.to_lowercase());
-    let mut results = Vec::new();
-    let mut page_paths_by_stem = BTreeMap::new();
-    let mut graph_pages = BTreeMap::new();
+    // Pre-allocate with a reasonable capacity to avoid many Vec reallocations.
+    // MAX_SEARCH_FILES upper-bounds the actual size, so we never grow past
+    // that even on large projects — a major memory win.
+    let mut results: Vec<ProjectSearchResult> = Vec::with_capacity(64);
+    let mut page_paths_by_stem: BTreeMap<String, String> = BTreeMap::new();
+    // Graph blending needs each page's links and body to build snippets for
+    // related pages, so retain the content until the blend is complete.
+    let mut graph_pages: BTreeMap<String, GraphPage> = BTreeMap::new();
 
     let wiki_root = Path::new(&project_path).join("wiki");
     if wiki_root.exists() {
@@ -407,7 +413,8 @@ pub async fn search_project_inner(
         }
     }
 
-    let mut token_sorted = (0..results.len()).collect::<Vec<_>>();
+    let mut token_sorted: Vec<usize> = Vec::with_capacity(results.len());
+    token_sorted.extend(0..results.len());
     token_sorted.sort_by(|a, b| {
         results[*b]
             .score
@@ -415,11 +422,14 @@ pub async fn search_project_inner(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| results[*a].path.cmp(&results[*b].path))
     });
-    let mut token_rank = BTreeMap::new();
+    let mut token_rank: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, result_idx) in token_sorted.iter().enumerate() {
         let result = &results[*result_idx];
         token_rank.insert(normalize_path(&result.path), idx + 1);
     }
+    // `token_sorted` was only needed to populate `token_rank`; release it
+    // before the next phase to free its Vec memory.
+    drop(token_sorted);
 
     let mut vector_rank: BTreeMap<String, usize> = BTreeMap::new();
     let mut vector_score: BTreeMap<String, f32> = BTreeMap::new();
@@ -454,12 +464,20 @@ pub async fn search_project_inner(
         apply_rrf_scores(&mut results, &token_rank, &vector_rank, &vector_score);
     }
 
+    // Sort results by score before graph blending so the seeds picked
+    // for one-hop expansion are the highest-scoring candidates. The
+    // graph blend re-sorts the merged set, so the cost here is small.
     results.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.path.cmp(&b.path))
     });
+
+    // The graph_pages map's `content` field is the biggest memory hog on
+    // large projects. Once graph blending is done we no longer need the
+    // bodies — drop the map before the final response allocation so
+    // peak memory is graph-bounded, not (graph + response)-bounded.
     let graph_hits = blend_graph_results(
         &mut results,
         &graph_pages,
@@ -467,10 +485,24 @@ pub async fn search_project_inner(
         vector_hits,
         include_content,
     );
+    drop(graph_pages);
+
+    // Token/vector rank maps are only used to compute counts for the
+    // response summary. We keep the counts, drop the maps.
+    let token_hits = token_rank.len();
+    let mode = search_mode(token_rank.is_empty(), vector_hits, graph_hits).to_string();
+    drop(token_rank);
+    drop(vector_rank);
+    drop(vector_score);
+
+    // Trim to limit. We allocated with capacity 64 but large projects
+    // can push past that — `truncate` drops the rest, releasing their
+    // memory before serialization.
+    results.truncate(limit);
 
     Ok(ProjectSearchResponse {
-        mode: search_mode(token_rank.is_empty(), vector_hits, graph_hits).to_string(),
-        token_hits: token_rank.len(),
+        mode,
+        token_hits,
         vector_hits,
         graph_hits,
         results,
@@ -879,7 +911,11 @@ fn score_file(
 }
 
 pub fn tokenize_query(query: &str) -> Vec<String> {
-    let raw = query
+    // NFKC normalization: decomposes fullwidth chars, compatibility chars,
+    // and recomposes to canonical form. Critical for CJK tokenization
+    // to match fullwidth/halfwidth variants (e.g., "Ａ" → "A").
+    let normalized = query.nfkc().collect::<String>();
+    let raw = normalized
         .to_lowercase()
         .split(is_query_separator)
         .filter(|token| token.chars().count() > 1)

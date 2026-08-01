@@ -1,7 +1,33 @@
 export interface WebSession {
   authenticated: boolean
   user: string | null
+  displayName: string | null
+  role: "admin" | "editor" | "reviewer" | "viewer" | null
   csrfToken: string | null
+}
+
+export interface WebUser {
+  username: string
+  displayName: string
+  role: "admin" | "editor" | "reviewer" | "viewer"
+  active: boolean
+  createdAt: number
+}
+
+export interface ChatFeedbackRecord {
+  id: string
+  pagePath: string
+  verdict: "correct" | "incorrect"
+  status: "confirmed" | "applied"
+  reviewer: string
+  reviewerDisplayName: string
+  question: string
+  answerExcerpt: string
+  correctionType: string
+  correctionSummary: string
+  originalHash: string
+  resultingHash: string
+  createdAt: number
 }
 
 export interface WebProject {
@@ -18,7 +44,7 @@ export interface WebFileNode {
 }
 
 export interface WebSettings {
-  llmProvider: "ollama" | "openai-compatible"
+  llmProvider: "ollama" | "openai-compatible" | "openrouter"
   llmBaseUrl: string
   llmModel: string
   llmApiKey: string
@@ -65,6 +91,31 @@ export async function login(username: string, password: string): Promise<WebSess
 export async function logout(): Promise<void> {
   await request("/auth/logout", { method: "POST" })
   csrfToken = ""
+}
+
+export async function listUsers(): Promise<WebUser[]> {
+  return (await request<{ users: WebUser[] }>("/users")).users
+}
+
+export function createUser(input: {
+  username: string
+  displayName: string
+  role: WebUser["role"]
+  password: string
+}): Promise<WebUser> {
+  return request("/users", { method: "POST", body: JSON.stringify(input) })
+}
+
+export function updateUser(username: string, input: {
+  displayName: string
+  role: WebUser["role"]
+  active: boolean
+  password?: string
+}): Promise<WebUser> {
+  return request(`/users/${encodeURIComponent(username)}`, {
+    method: "PUT",
+    body: JSON.stringify(input),
+  })
 }
 
 export async function listProjects(): Promise<WebProject[]> {
@@ -169,6 +220,37 @@ export async function chat(
     message?: { content?: string }
   }>("/llm/chat", { method: "POST", body: JSON.stringify({ messages }) })
   return response.choices?.[0]?.message?.content ?? response.message?.content ?? ""
+}
+
+export function getChatFeedback(projectId: string, path = ""): Promise<{
+  currentHash: string
+  records: ChatFeedbackRecord[]
+}> {
+  const query = path ? `?path=${encodeURIComponent(path)}` : ""
+  return request(`/projects/${projectId}/feedback${query}`)
+}
+
+export function submitChatFeedback(projectId: string, input: {
+  verdict: "correct" | "incorrect"
+  path?: string
+  baseHash?: string
+  question: string
+  answerExcerpt: string
+  correctionType?: string
+  correctionSummary?: string
+  correctedContents?: string
+}): Promise<{ record: ChatFeedbackRecord }> {
+  return request(`/projects/${projectId}/feedback`, {
+    method: "POST",
+    body: JSON.stringify({
+      path: "",
+      baseHash: "",
+      correctionType: "",
+      correctionSummary: "",
+      correctedContents: "",
+      ...input,
+    }),
+  })
 }
 
 export function relativeWikiPath(absolutePath: string): string {

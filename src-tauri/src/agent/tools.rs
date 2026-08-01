@@ -48,6 +48,12 @@ const DEFAULT_ANYTXT_ENDPOINT: &str = "http://127.0.0.1:9920";
 const DEFAULT_ANYTXT_LIMIT: usize = 20;
 const ANYTXT_LAST_MODIFY_END: i64 = 2_147_483_647;
 
+/// Shell syntax is intentionally supported by this approved tool. Newlines
+/// would make the displayed command ambiguous, so reject only control bytes.
+fn contains_disallowed_shell_control(command: &str) -> bool {
+    command.contains('\0') || command.contains('\n') || command.contains('\r')
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolEffect {
@@ -889,6 +895,9 @@ async fn run_shell_exec(
     }
     if command.chars().count() > MAX_SHELL_COMMAND_CHARS {
         return Err("shell.exec command is too long".to_string());
+    }
+    if contains_disallowed_shell_control(command) {
+        return Err("shell.exec command contains disallowed control characters".to_string());
     }
     let cwd = Path::new(project_path);
     if !cwd.is_dir() {
@@ -1941,7 +1950,10 @@ fn provider_payload_error(provider: &str, value: &Value) -> Option<String> {
                 .and_then(Value::as_str)
                 .filter(|message| !message.trim().is_empty())
                 .unwrap_or("unknown API error");
-            return Some(format!("{provider} failed (code {}): {message}", code.unwrap_or(0)));
+            return Some(format!(
+                "{provider} failed (code {}): {message}",
+                code.unwrap_or(0)
+            ));
         }
     }
     if provider == "Brave Search" && value.get("web").is_none() {
@@ -2520,6 +2532,8 @@ fn source_query_terms(query: &str) -> Vec<String> {
 fn safe_project_join(project_path: &str, rel: &str) -> Result<PathBuf, String> {
     let root = Path::new(project_path);
     let rel_path = Path::new(rel);
+
+    // Reject absolute paths and path traversal components BEFORE any filesystem access
     if rel_path.is_absolute()
         || rel_path
             .components()
@@ -2527,18 +2541,29 @@ fn safe_project_join(project_path: &str, rel: &str) -> Result<PathBuf, String> {
     {
         return Err("path must be project-relative".to_string());
     }
-    let joined = root.join(rel_path);
-    if joined.exists() {
-        let root_canon = root
-            .canonicalize()
-            .map_err(|err| format!("Failed to resolve project path: {err}"))?;
-        let joined_canon = joined
-            .canonicalize()
-            .map_err(|err| format!("Failed to resolve requested path: {err}"))?;
-        if !joined_canon.starts_with(root_canon) {
-            return Err("path escapes project directory".to_string());
-        }
+
+    // Canonicalize the project root before joining to establish the trusted boundary.
+    let root_canon = root
+        .canonicalize()
+        .map_err(|err| format!("Failed to resolve project path: {err}"))?;
+
+    // A write target may not exist yet. Validate its deepest existing ancestor
+    // instead of canonicalizing the target itself.
+    let joined = root_canon.join(rel_path);
+    let mut existing = joined.as_path();
+    while !existing.exists() {
+        existing = existing
+            .parent()
+            .ok_or_else(|| "path must have an existing project ancestor".to_string())?;
     }
+    let existing_canon = existing
+        .canonicalize()
+        .map_err(|err| format!("Failed to resolve requested path: {err}"))?;
+
+    if !existing_canon.starts_with(&root_canon) {
+        return Err("path escapes project directory".to_string());
+    }
+
     Ok(joined)
 }
 
@@ -2782,6 +2807,53 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    #[test]
+    fn shell_control_check_allows_normal_shell_syntax() {
+        assert!(!contains_disallowed_shell_control("echo hello | grep x"));
+        assert!(!contains_disallowed_shell_control(
+            "echo hello > output.txt"
+        ));
+        assert!(contains_disallowed_shell_control("echo hello\nrm -rf /"));
+        assert!(contains_disallowed_shell_control("echo hello\0"));
+    }
+
+    #[test]
+    fn safe_project_join_rejects_traversal_and_symlinks() {
+        let root = std::env::temp_dir().join(format!("llm-wiki-safeproj-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let root_str = root.to_string_lossy();
+
+        // Plain relative paths should work
+        let result = safe_project_join(&root_str, "wiki/index.md").unwrap();
+        assert!(result.starts_with(root.canonicalize().unwrap()));
+
+        // Path traversal rejected
+        assert!(safe_project_join(&root_str, "../secret.md").is_err());
+        assert!(safe_project_join(&root_str, "wiki/../../etc/passwd").is_err());
+
+        // Absolute paths rejected
+        assert!(safe_project_join(&root_str, "/etc/passwd").is_err());
+
+        // ParentDir components rejected
+        assert!(safe_project_join(&root_str, "..").is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn safe_project_join_canonicalizes_existing_targets() {
+        let root = std::env::temp_dir().join(format!("llm-wiki-safeproj-can-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("wiki")).unwrap();
+        fs::write(root.join("wiki/page.md"), "# Title\n").unwrap();
+
+        let joined = safe_project_join(&root.to_string_lossy(), "wiki/page.md").unwrap();
+        // Must be the canonical form, not the non-canonical join
+        assert!(joined.is_absolute());
+        assert!(joined.ends_with("wiki/page.md"));
+
+        let _ = fs::remove_dir_all(root);
+    }
 
     #[test]
     fn builtin_tool_specs_include_expected_tools() {

@@ -41,6 +41,11 @@ jobs:
         with:
           workspaces: src-tauri
 
+      # Protocol URL rules do not need the Tauri/PDFium/LanceDB dependency
+      # graph. Run them independently so they remain fast on a cold runner.
+      - name: Run dependency-free Rust unit tests
+        run: cargo test --manifest-path src-tauri/llm-config/Cargo.toml
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:

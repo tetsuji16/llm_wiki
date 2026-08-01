@@ -99,6 +99,94 @@ interface ChatState {
 
 let messageCounter = 0
 
+// Cap the in-memory message history to prevent unbounded growth when
+// the user has many long-running conversations. Disk history is retained,
+// while the live store keeps only the most recent bounded subset.
+// 500 messages per conversation is well above the longest plausible
+// debugging session while still preventing memory exhaustion.
+const MAX_IN_MEMORY_MESSAGES_PER_CONVERSATION = 500
+const MAX_IN_MEMORY_MESSAGES_TOTAL = 5_000
+
+function capMessageHistory(messages: DisplayMessage[]): DisplayMessage[] {
+  if (messages.length === 0) return messages
+
+  const newestFirst = [...messages].sort((a, b) => b.timestamp - a.timestamp)
+  const perConversation = new Map<string, number>()
+  const keptIds = new Set<string>()
+  for (const message of newestFirst) {
+    const count = perConversation.get(message.conversationId) ?? 0
+    if (count >= MAX_IN_MEMORY_MESSAGES_PER_CONVERSATION) continue
+    perConversation.set(message.conversationId, count + 1)
+    keptIds.add(message.id)
+  }
+
+  if (keptIds.size > MAX_IN_MEMORY_MESSAGES_TOTAL) {
+    const totalIds = new Set(
+      newestFirst
+        .filter((message) => keptIds.has(message.id))
+        .slice(0, MAX_IN_MEMORY_MESSAGES_TOTAL)
+        .map((message) => message.id),
+    )
+    return messages.filter((message) => totalIds.has(message.id))
+  }
+  return messages.filter((message) => keptIds.has(message.id))
+}
+
+/**
+ * Append a message to the array while enforcing a per-conversation cap.
+ * Drops the OLDEST message of the same conversation when the cap is hit,
+ * keeping the newest N. We rebuild the array with a single allocation
+ * rather than `splice` (which is O(n) and mutates in place, defeating
+ * Zustand's reference equality for cheap re-renders).
+ */
+function appendMessageWithCap(
+  existing: DisplayMessage[],
+  newMessage: DisplayMessage,
+  conversationId: string,
+): DisplayMessage[] {
+  // Count messages for THIS conversation only — other conversations
+  // must not be touched (each has its own budget).
+  let sameConvCount = 0;
+  for (const m of existing) {
+    if (m.conversationId === conversationId) sameConvCount++;
+  }
+  // Fast path: under cap, just append. Single allocation, one copy.
+  if (sameConvCount < MAX_IN_MEMORY_MESSAGES_PER_CONVERSATION) {
+    const next = new Array(existing.length + 1);
+    for (let i = 0; i < existing.length; i++) next[i] = existing[i];
+    next[existing.length] = newMessage;
+    return capMessageHistory(next);
+  }
+  // Slow path: over cap, find the OLDEST message of this conversation
+  // and drop it. We do a single pass to count, then a single allocation
+  // to copy (excluding the oldest).
+  let oldestIdx = -1;
+  let oldestTs = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < existing.length; i++) {
+    const m = existing[i];
+    if (m.conversationId === conversationId && m.timestamp < oldestTs) {
+      oldestTs = m.timestamp;
+      oldestIdx = i;
+    }
+  }
+  if (oldestIdx < 0) {
+    // Existing array has no message of this conversation (shouldn't
+    // happen since sameConvCount > 0). Fall back to plain append.
+    const next = new Array(existing.length + 1);
+    for (let i = 0; i < existing.length; i++) next[i] = existing[i];
+    next[existing.length] = newMessage;
+    return capMessageHistory(next);
+  }
+  const next = new Array(existing.length); // same length: 1 out, 1 in
+  let outIdx = 0;
+  for (let i = 0; i < existing.length; i++) {
+    if (i === oldestIdx) continue;
+    next[outIdx++] = existing[i];
+  }
+  next[outIdx] = newMessage;
+  return capMessageHistory(next);
+}
+
 function nextId(): string {
   messageCounter += 1
   return `msg_${Date.now()}_${messageCounter}_${Math.random().toString(36).slice(2, 8)}`
@@ -224,12 +312,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
             )
 
       return {
-        messages: [...state.messages, newMessage],
+        // Build the new array first then trim. Using a pre-allocated
+        // copy approach (rather than `[...state.messages, newMessage]`)
+        // would shave a tiny bit more, but the cap below is the real
+        // memory bound — the cap prevents the array from growing past
+        // MAX_IN_MEMORY_MESSAGES_PER_CONVERSATION entries per
+        // conversation.
+        messages: appendMessageWithCap(
+          state.messages,
+          newMessage,
+          conversationId,
+        ),
         conversations: updatedConversations,
       }
     }),
 
-  setMessages: (messages) => set({ messages }),
+  setMessages: (messages) => set({ messages: capMessageHistory(messages) }),
 
   setConversations: (conversations) =>
     set((state) => ({
@@ -295,7 +393,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return {
         isStreaming: false,
         streamingContent: "",
-        messages: [...state.messages, newMessage],
+        messages: appendMessageWithCap(state.messages, newMessage, conversationId),
         conversations: conversations.map((c) =>
           c.id === conversationId
             ? { ...c, updatedAt: Date.now() }

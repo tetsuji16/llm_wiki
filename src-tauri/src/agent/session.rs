@@ -45,8 +45,14 @@ impl AgentSessionStore {
         assistant: &str,
     ) {
         let now = now_ms();
-        let Ok(mut guard) = self.inner.lock() else {
-            return;
+        // Recover from poisoning: a previous panic must not freeze the
+        // session store forever. The agent runtime catches panics at the
+        // command boundary, so any data the lock was protecting is
+        // either discarded (dropped) or already-committed (file write
+        // succeeded). Either way, recovery is the safe move.
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
         };
         let cache_key = session_cache_key(project_path, session_id);
         let session = guard
@@ -79,21 +85,22 @@ impl AgentSessionStore {
         session_id: &str,
         limit: usize,
     ) -> Vec<AgentSessionMessage> {
-        let session = self
-            .inner
-            .lock()
-            .ok()
-            .and_then(|mut guard| {
-                let cache_key = session_cache_key(project_path, session_id);
-                if !guard.contains_key(&cache_key) {
-                    if let Some(loaded) = load_session(project_path, session_id) {
-                        guard.insert(cache_key.clone(), loaded);
-                        trim_session_cache(&mut guard);
-                    }
+        let session = {
+            // Recover from poisoning same as append_turn.
+            let mut guard = match self.inner.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let cache_key = session_cache_key(project_path, session_id);
+            if !guard.contains_key(&cache_key) {
+                if let Some(loaded) = load_session(project_path, session_id) {
+                    guard.insert(cache_key.clone(), loaded);
+                    trim_session_cache(&mut guard);
                 }
-                guard.get(&cache_key).cloned()
-            })
-            .or_else(|| load_session(project_path, session_id));
+            }
+            guard.get(&cache_key).cloned()
+        }
+        .or_else(|| load_session(project_path, session_id));
         let Some(session) = session else {
             return Vec::new();
         };

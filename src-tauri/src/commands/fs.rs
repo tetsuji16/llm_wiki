@@ -23,6 +23,9 @@ const MEDIA_EXTS: &[&str] = &[
 const EBOOK_EXTS: &[&str] = &["epub", "mobi"];
 const LEGACY_DOC_EXTS: &[&str] = &["ppt", "pages", "numbers", "key"];
 
+/// Maximum file size for text reads (100 MiB). Prevents OOM from loading huge files.
+const MAX_TEXT_READ_BYTES: u64 = 100 * 1024 * 1024;
+
 fn require_absolute_path(operation: &str, path: &str) -> Result<(), String> {
     if is_absolute_path_cross_platform(path) {
         Ok(())
@@ -98,6 +101,20 @@ pub async fn read_file(path: String, extract_images: Option<bool>) -> Result<Str
                         p.file_name().unwrap_or_default().to_string_lossy(), e))
                 }
                 _ => {
+                    // Reject special files (for example FIFOs) before a blocking
+                    // text read, then bound regular-file reads to prevent OOM.
+                    let metadata = fs::metadata(&path)
+                        .map_err(|e| format!("Failed to stat file '{}': {}", path, e))?;
+                    if !metadata.is_file() {
+                        return Err(format!("Path '{}' is not a regular file", path));
+                    }
+                    if metadata.len() > MAX_TEXT_READ_BYTES {
+                        return Err(format!(
+                            "File '{}' is too large ({:.1} MB > 100 MB limit)",
+                            path,
+                            metadata.len() as f64 / 1_048_576.0
+                        ));
+                    }
                     match fs::read_to_string(&path) {
                         Ok(content) => Ok(content),
                         Err(e) => {

@@ -25,6 +25,11 @@ const MAX_RETRY_COUNT: u32 = 3;
 const APP_WRITE_IGNORE_MS: i64 = 4_000;
 const QUEUE_EMIT_EVERY: usize = 25;
 const LINUX_RESCAN_INTERVAL_MS: i64 = 10_000;
+// Cap the file change queue to keep memory bounded under heavy filesystem
+// activity (e.g. a `git checkout` of a large repo). 5000 tasks is well
+// above any realistic batch and still fits in tens of MB. Older Done/Superseded
+// tasks are pruned first.
+const MAX_QUEUE_TASKS: usize = 5000;
 const DEFAULT_SOURCE_WATCH_CONFIG_JSON: &str =
     include_str!("../../../src/lib/source-watch-defaults.json");
 
@@ -377,7 +382,7 @@ pub fn retry_file_change_task(
                     task.updated_at = now;
                 }
             }
-            write_queue(&root, &queue)
+            write_queue(&root, &mut queue)
         })?;
         process_queue(&app, &root, &project_id)?;
         let queue = with_queue_lock(&root, || read_queue(&root))?;
@@ -400,7 +405,7 @@ pub fn ignore_file_change_task(
             queue
                 .tasks
                 .retain(|task| !(task.id == task_id && task.project_id == project_id));
-            write_queue(&root, &queue)?;
+            write_queue(&root, &mut queue)?;
             read_queue(&root)
         })?;
         emit_queue(&app, &project_id, &queue);
@@ -744,7 +749,7 @@ fn enqueue_paths(root: &Path, project_id: &str, rels: BTreeSet<String>) -> Resul
         for (rel, kind, old, new) in changes {
             upsert_task(&mut queue, project_id, &rel, kind, old, new, now);
         }
-        write_queue(root, &queue)
+        write_queue(root, &mut queue)
     })
 }
 
@@ -841,7 +846,7 @@ fn process_queue_inner(
             queue.tasks[idx].status = FileChangeStatus::Processing;
             queue.tasks[idx].updated_at = now_ms();
             let task = queue.tasks[idx].clone();
-            write_queue(root, &queue)?;
+            write_queue(root, &mut queue)?;
             Ok(Some((task, queue)))
         });
         let picked = match pick_result {
@@ -912,7 +917,7 @@ fn process_queue_inner(
             queue
                 .tasks
                 .retain(|task| task.status != FileChangeStatus::Done);
-            write_queue(root, &queue)?;
+            write_queue(root, &mut queue)?;
             read_queue(root)
         });
         let queue = match update_result {
@@ -967,7 +972,7 @@ fn reset_processing_tasks(root: &Path, project_id: &str) -> Result<(), String> {
         }
     }
     if changed {
-        write_queue(root, &queue)?;
+        write_queue(root, &mut queue)?;
     }
     Ok(())
 }
@@ -1269,7 +1274,30 @@ fn read_queue(root: &Path) -> Result<FileChangeQueue, String> {
     })
 }
 
-fn write_queue(root: &Path, queue: &FileChangeQueue) -> Result<(), String> {
+fn write_queue(root: &Path, queue: &mut FileChangeQueue) -> Result<(), String> {
+    // Bound memory + on-disk JSON size by pruning oldest terminal
+    // tasks (Done/Superseded) when the queue is at capacity. We never
+    // touch Pending/Processing/Failed — those still need user action.
+    if queue.tasks.len() > MAX_QUEUE_TASKS {
+        let excess = queue.tasks.len() - MAX_QUEUE_TASKS;
+        // Collect indexes of tasks to remove in ascending timestamp
+        // order; remove the oldest terminal ones first.
+        let mut to_remove: Vec<usize> = (0..queue.tasks.len())
+            .filter(|&i| {
+                matches!(
+                    queue.tasks[i].status,
+                    FileChangeStatus::Done | FileChangeStatus::Superseded
+                )
+            })
+            .collect();
+        to_remove.sort_by_key(|&i| queue.tasks[i].updated_at);
+        to_remove.truncate(excess);
+        // Remove in descending index order so the indexes stay valid.
+        to_remove.sort_by(|a, b| b.cmp(a));
+        for i in to_remove {
+            queue.tasks.remove(i);
+        }
+    }
     write_json(root.join(QUEUE_FILE), queue)
 }
 
@@ -1429,14 +1457,11 @@ mod tests {
         enqueue_rescan_changes(&root, "p1", &default_watch_config()).unwrap();
         let first = read_queue(&root).unwrap().tasks[0].clone();
         apply_task_to_snapshot(&root, &first).unwrap();
-        write_queue(
-            &root,
-            &FileChangeQueue {
-                version: 1,
-                tasks: vec![],
-            },
-        )
-        .unwrap();
+        let mut empty_queue = FileChangeQueue {
+            version: 1,
+            tasks: vec![],
+        };
+        write_queue(&root, &mut empty_queue).unwrap();
 
         fs::write(root.join(rel), "bbbb").unwrap();
         enqueue_paths(&root, "p1", BTreeSet::from([rel.to_string()])).unwrap();

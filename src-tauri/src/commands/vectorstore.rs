@@ -179,8 +179,9 @@ pub async fn vector_upsert(
                 .await
                 .map_err(|e| format!("Open table error: {e}"))?;
 
-            // Delete existing entry then add new one
-            if let Err(e) = table.delete(&format!("page_id = '{}'", page_id)).await {
+            // Delete existing entry then add new one — escape single quotes for filter safety
+            let safe_page_id = page_id.replace('\'', "''");
+            if let Err(e) = table.delete(&format!("page_id = '{}'", safe_page_id)).await {
                 eprintln!(
                     "[vectorstore] Warning: delete before upsert failed for '{}': {}",
                     page_id, e
@@ -300,8 +301,10 @@ pub async fn vector_delete(project_path: String, page_id: String) -> Result<(), 
             .await
             .map_err(|e| format!("Open table error: {e}"))?;
 
+        // Escape single quotes for filter safety
+        let safe_page_id = page_id.replace('\'', "''");
         table
-            .delete(&format!("page_id = '{}'", page_id))
+            .delete(&format!("page_id = '{}'", safe_page_id))
             .await
             .map_err(|e| format!("Delete error: {e}"))?;
 
@@ -499,8 +502,10 @@ pub async fn vector_upsert_chunks(
                 .await
                 .map_err(|e| format!("Open table error: {e}"))?;
 
+            // Escape single quotes for filter safety
+            let safe_page_id = page_id.replace('\'', "''");
             table
-                .delete(&format!("page_id = '{}'", page_id))
+                .delete(&format!("page_id = '{}'", safe_page_id))
                 .await
                 .map_err(|e| {
                     format!(
@@ -649,8 +654,10 @@ pub async fn vector_delete_page(project_path: String, page_id: String) -> Result
             .await
             .map_err(|e| format!("Open table error: {e}"))?;
 
+        // Escape single quotes for filter safety
+        let safe_page_id = page_id.replace('\'', "''");
         table
-            .delete(&format!("page_id = '{}'", page_id))
+            .delete(&format!("page_id = '{}'", safe_page_id))
             .await
             .map_err(|e| format!("Delete error: {e}"))?;
 

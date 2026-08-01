@@ -1,6 +1,24 @@
 import { create } from "zustand"
 import { normalizeReviewTitle } from "@/lib/review-utils"
 
+// Cap review items to keep the in-memory list bounded. 1000 covers
+// large multi-day review queues while keeping recent unresolved items visible.
+const MAX_REVIEW_ITEMS = 1000
+
+function capReviewItems(items: ReviewItem[]): ReviewItem[] {
+  if (items.length <= MAX_REVIEW_ITEMS) return items
+
+  const unresolved = items.filter((item) => !item.resolved)
+  const resolved = items.filter((item) => item.resolved)
+  // Prefer unresolved items, but always enforce the advertised bound. Keeping
+  // the newest entries makes newly discovered corrections actionable.
+  const keptUnresolved = unresolved.slice(-MAX_REVIEW_ITEMS)
+  const remaining = MAX_REVIEW_ITEMS - keptUnresolved.length
+  return remaining > 0
+    ? keptUnresolved.concat(resolved.slice(-remaining))
+    : keptUnresolved
+}
+
 export interface ReviewOption {
   label: string
   action: string // identifier for the action
@@ -114,9 +132,7 @@ export const useReviewStore = create<ReviewState>((set) => ({
       if (state.items.some((it) => it.id === id)) {
         return { items: state.items }
       }
-      return {
-        items: [...state.items, { ...item, id, resolved: false, createdAt: Date.now() }],
-      }
+      return { items: capReviewItems([...state.items, { ...item, id, resolved: false, createdAt: Date.now() }]) }
     }),
 
   addItems: (items) =>
@@ -150,7 +166,7 @@ export const useReviewStore = create<ReviewState>((set) => ({
         }
       }
 
-      return { items: result }
+      return { items: capReviewItems(result) }
     }),
 
   setItems: (items) => {
@@ -160,7 +176,8 @@ export const useReviewStore = create<ReviewState>((set) => ({
     // resolved review keeps its resolution across the id-scheme change.
     // Computing the id from content (not the old id) makes this
     // idempotent — no migration-version flag needed.
-    set({ items: normalizeReviewItems(items) })
+    const normalized = normalizeReviewItems(items)
+    set({ items: capReviewItems(normalized) })
   },
 
   resolveItem: (id, action) =>
