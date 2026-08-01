@@ -24,6 +24,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use llm_wiki_llm_config::chat_completion_url;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1588,7 +1589,7 @@ async fn call_local_llm(
     // Settings may originate from environment variables or a hand-edited JSON
     // file, so validate again immediately before sending prompt content.
     let base = normalize_http_url(&settings.llm_base_url)?;
-    let url = llm_chat_url(&settings.llm_provider, &base);
+    let url = chat_completion_url(&settings.llm_provider, &base);
     let mut builder = state.client.post(url).json(&json!({
         "model": model,
         "messages": messages,
@@ -2050,17 +2051,6 @@ fn normalize_http_url(value: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn llm_chat_url(provider: &str, base: &str) -> String {
-    if provider == "openrouter" {
-        format!("{}/chat/completions", base.trim_end_matches('/'))
-    } else {
-        format!(
-            "{}/v1/chat/completions",
-            base.trim_end_matches('/').trim_end_matches("/v1")
-        )
-    }
-}
-
 fn safe_slug(value: &str) -> String {
     let mut slug = String::new();
     let mut dash = false;
@@ -2169,18 +2159,6 @@ mod tests {
         assert!(normalize_http_url("https://api.openai.com/v1").is_ok());
         assert!(normalize_http_url("https://ollama.com").is_ok());
         assert!(normalize_http_url("http://8.8.8.8:11434").is_ok());
-    }
-
-    #[test]
-    fn openrouter_uses_its_api_v1_chat_path_once() {
-        assert_eq!(
-            llm_chat_url("openrouter", "https://openrouter.ai/api/v1"),
-            "https://openrouter.ai/api/v1/chat/completions"
-        );
-        assert_eq!(
-            llm_chat_url("openai-compatible", "http://192.168.1.50:8000/v1"),
-            "http://192.168.1.50:8000/v1/chat/completions"
-        );
     }
 
     #[test]

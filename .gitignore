@@ -13,6 +13,11 @@ dist-rc/
 # Rust build artifacts
 src-tauri/target/
 src-tauri/target-*/
+# The dependency-free protocol test crate is a library. Its lockfile and
+# standalone target directory are generated locally; the application lockfile
+# remains the single source of dependency resolution.
+src-tauri/llm-config/Cargo.lock
+src-tauri/llm-config/target/
 
 # Tauri generated files
 src-tauri/gen/
