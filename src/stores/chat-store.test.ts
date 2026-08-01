@@ -166,4 +166,54 @@ describe("chat-store conversation isolation", () => {
       "/project/wiki/overview.md",
     ])
   })
+
+  it("caps per-conversation message history to bound memory", () => {
+    // The cap is private; we just verify behavior stays bounded when
+    // adding a large number of messages and that the NEWEST message is
+    // always retained (oldest are evicted first).
+    const conversationId = useChatStore.getState().createConversation()
+    // 510 messages = MAX_IN_MEMORY_MESSAGES_PER_CONVERSATION (500) + 10 over cap.
+    // We don't import the constant directly to keep the test resilient
+    // to future tuning, but 510 is well past the documented cap.
+    for (let i = 0; i < 510; i++) {
+      useChatStore
+        .getState()
+        .addMessageToConversation(conversationId, "user", `msg-${i}`);
+    }
+    const messages = useChatStore.getState().messages.filter(
+      (m) => m.conversationId === conversationId
+    );
+    // The store MUST not grow unbounded; cap at 500 enforced internally.
+    expect(messages.length).toBeLessThanOrEqual(500);
+    // Newest message must be the most recently added (eviction is FIFO).
+    expect(messages[messages.length - 1].content).toBe("msg-509");
+  })
+
+  it("enforces the cap when assistant streams are finalized", () => {
+    const conversationId = useChatStore.getState().createConversation()
+    for (let i = 0; i < 260; i++) {
+      useChatStore.getState().addMessageToConversation(conversationId, "user", `question-${i}`)
+      useChatStore.getState().finalizeStreamForConversation(conversationId, `answer-${i}`)
+    }
+    const messages = useChatStore.getState().messages.filter(
+      (message) => message.conversationId === conversationId,
+    )
+    expect(messages.length).toBeLessThanOrEqual(500)
+    expect(messages[messages.length - 1].content).toBe("answer-259")
+  })
+
+  it("bounds persisted history when it is loaded into the store", () => {
+    const messages = Array.from({ length: 510 }, (_, index) => ({
+      id: `loaded-${index}`,
+      conversationId: "loaded-conversation",
+      role: "user" as const,
+      content: `loaded-${index}`,
+      timestamp: index,
+    }))
+    useChatStore.getState().setMessages(messages)
+    const loaded = useChatStore.getState().messages
+    expect(loaded).toHaveLength(500)
+    expect(loaded[0].content).toBe("loaded-10")
+    expect(loaded[loaded.length - 1].content).toBe("loaded-509")
+  })
 })

@@ -9,7 +9,6 @@
 
 use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-
 /// Run a synchronous command body, converting any panic into an Err.
 pub fn run_guarded<T, F>(label: &str, f: F) -> Result<T, String>
 where

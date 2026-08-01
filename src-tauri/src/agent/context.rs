@@ -142,9 +142,9 @@ fn render_available_skills(skills: &[AgentSkill]) -> String {
     for skill in skills.iter().take(MAX_AUTO_SKILLS) {
         let entry = format!(
             "  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n  </skill>\n",
-            escape_xml(&skill.name),
-            escape_xml(skill.description.trim()),
-            escape_xml(&skill.location)
+            sanitize_for_prompt(&skill.name),
+            sanitize_for_prompt(skill.description.trim()),
+            sanitize_for_prompt(&skill.location)
         );
         let next_len = out.chars().count() + entry.chars().count();
         if next_len > MAX_AUTO_SKILL_INDEX_CHARS {
@@ -166,10 +166,10 @@ fn render_available_skills(skills: &[AgentSkill]) -> String {
 fn render_explicit_skill(skill: &AgentSkill) -> String {
     format!(
         "\n<skill name=\"{}\" location=\"{}\">\nReferences are relative to {}.\n\n{}\n</skill>",
-        escape_xml(&skill.name),
-        escape_xml(&skill.location),
-        skill.base_dir,
-        skill.instructions.trim()
+        sanitize_for_prompt(&skill.name),
+        sanitize_for_prompt(&skill.location),
+        sanitize_for_prompt(&skill.base_dir),
+        sanitize_for_prompt(skill.instructions.trim())
     )
 }
 
@@ -200,13 +200,13 @@ fn build_user_context(input: AgentContextInput<'_>) -> String {
             // Escaping prevents contents from closing host-owned context tags.
             // Budget the body separately so truncation never drops the closing
             // tag and leaves subsequent host context structurally ambiguous.
-            let prefix = format!("\n<file path=\"{}\">\n", escape_xml(path));
+            let prefix = format!("\n<file path=\"{}\">\n", sanitize_for_prompt(path));
             let suffix = "\n</file>\n";
             let overhead = prefix.chars().count() + suffix.chars().count();
             if remaining <= overhead {
                 break;
             }
-            let body = trim_chars(&escape_xml(content), remaining - overhead);
+            let body = trim_chars(&sanitize_for_prompt(content), remaining - overhead);
             out.push_str(&prefix);
             out.push_str(&body);
             out.push_str(suffix);
@@ -359,6 +359,57 @@ fn escape_xml(input: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+/// Sanitize user-controlled input to prevent prompt injection.
+/// Strips known control tokens before placing text in an XML-delimited context.
+pub fn sanitize_for_prompt(input: &str) -> String {
+    const RESERVED_TOKENS: &[&str] = &[
+        "<|tool_result|>",
+        "<|tool_call|>",
+        "<|assistant|>",
+        "<|system|>",
+        "<|function|>",
+        "<|endoftext|>",
+        "<|begin_of_text|>",
+        "<|end_of_text|>",
+        "<|start_header_id|>",
+        "<|end_header_id|>",
+        "<|user|>",
+        "<|tool|>",
+        "<|eot_id|>",
+        "<|eom_id|>",
+        "<|im_sep|>",
+        "<|python_tag|>",
+        "<|channel|>",
+        "<|reserved|>",
+        "<|return|>",
+        "<|start|>",
+        "<|end|>",
+        "<|code|>",
+        "<|json|>",
+        "<|",
+        "|>",
+        "<<SYS>>",
+        "<</SYS>>",
+        "[INST]",
+        "[/INST]",
+        "<s>",
+        "</s>",
+        "<<BEGIN>>",
+        "<<END>>",
+        "### Instruction:",
+        "### Response:",
+    ];
+    let mut out = input.to_string();
+    for token in RESERVED_TOKENS {
+        out = out.replace(token, "");
+    }
+    const MAX_LEN: usize = 50_000;
+    if out.chars().count() > MAX_LEN {
+        out = out.chars().take(MAX_LEN).collect();
+    }
+    escape_xml(&out)
 }
 
 pub fn intent_label(intent: QueryIntent) -> &'static str {
@@ -641,5 +692,36 @@ mod tests {
     #[test]
     fn trim_chars_is_utf8_safe() {
         assert_eq!(trim_chars("煤矿安全治理", 5), "煤矿...");
+    }
+
+    #[test]
+    fn sanitize_for_prompt_strips_reserved_tokens() {
+        assert!(!sanitize_for_prompt("hello <|tool|> world").contains("<|tool|>"));
+        assert!(!sanitize_for_prompt("hello <|system|> world").contains("<|system|>"));
+        assert!(!sanitize_for_prompt("hello <|user|> world").contains("<|user|>"));
+        assert!(!sanitize_for_prompt("hello <|assistant|> world").contains("<|assistant|>"));
+        assert!(!sanitize_for_prompt("hello <|tool_call|> world").contains("<|tool_call|>"));
+        assert!(!sanitize_for_prompt("hello <|tool_result|> world").contains("<|tool_result|>"));
+        assert!(!sanitize_for_prompt("hello [INST] world").contains("[INST]"));
+        assert!(!sanitize_for_prompt("hello [/INST] world").contains("[/INST]"));
+        assert!(!sanitize_for_prompt("hello <<SYS>> world").contains("<<SYS>>"));
+        assert!(!sanitize_for_prompt("hello <</SYS>> world").contains("<</SYS>>"));
+        assert!(!sanitize_for_prompt("hello <s> world").contains("<s>"));
+        assert!(!sanitize_for_prompt("hello </s> world").contains("</s>"));
+    }
+
+    #[test]
+    fn sanitize_for_prompt_preserves_benign_content() {
+        let result = sanitize_for_prompt("hello <world> goodbye");
+        assert!(result.contains("hello"));
+        assert!(result.contains("world"));
+        assert!(result.contains("goodbye"));
+    }
+
+    #[test]
+    fn sanitize_for_prompt_truncates_pathological_input() {
+        let huge = "x".repeat(100_000);
+        let result = sanitize_for_prompt(&huge);
+        assert!(result.chars().count() <= 50_000);
     }
 }

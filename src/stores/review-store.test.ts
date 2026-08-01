@@ -358,3 +358,47 @@ describe("review-store resolveItem / dismissItem / clearResolved", () => {
     expect(remaining[0].title).toBe("B")
   })
 })
+
+describe("review-store memory cap", () => {
+  it("setItems drops oldest resolved items to keep memory bounded", () => {
+    // 1050 items, all with UNIQUE titles (so they don't dedup to one).
+    // Build the snapshot directly so id/title/etc are all valid up front.
+    // We use the store's internal makeInput pattern (type + title +
+    // description + options) so normalizeReviewItems is happy.
+    const snapshot: ReviewItem[] = []
+    for (let i = 0; i < 1050; i++) {
+      const input = makeInput({ title: `Review ${i}` })
+      const id = reviewIdFor(input)
+      snapshot.push({
+        id,
+        resolved: i < 1000, // first 1000 resolved, last 50 unresolved
+        resolvedAction: i < 1000 ? "user-resolved" : undefined,
+        createdAt: i,
+        ...input,
+      })
+    }
+    useReviewStore.getState().setItems(snapshot)
+    const kept = useReviewStore.getState().items
+    expect(kept.length).toBeLessThanOrEqual(1000)
+    // All 50 unresolved items must be preserved
+    const unresolved = kept.filter((it) => !it.resolved)
+    expect(unresolved).toHaveLength(50)
+  })
+
+  it("enforces the cap when every item is unresolved", () => {
+    const snapshot: ReviewItem[] = []
+    for (let i = 0; i < 1050; i++) {
+      const input = makeInput({ title: `Open ${i}` })
+      snapshot.push({
+        id: reviewIdFor(input),
+        resolved: false,
+        createdAt: i,
+        ...input,
+      })
+    }
+    useReviewStore.getState().setItems(snapshot)
+    const kept = useReviewStore.getState().items
+    expect(kept).toHaveLength(1000)
+    expect(kept[kept.length - 1].title).toBe("Open 1049")
+  })
+})

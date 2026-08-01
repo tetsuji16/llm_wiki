@@ -842,10 +842,13 @@ fn safe_join(project_path: &str, rel: &str) -> Result<PathBuf, String> {
             return Err("Path traversal is not allowed".to_string());
         }
     }
-    let joined = root.join(rel_path);
+    // Canonicalize the root FIRST to establish the trusted boundary.
+    // This prevents symlink-based escape even when the joined path
+    // doesn't exist yet (file may be created later via symlink).
     let root_canon = root
         .canonicalize()
         .map_err(|e| format!("Failed to resolve project path: {e}"))?;
+    let joined = root_canon.join(rel_path);
     if joined.exists() {
         let joined_canon = joined
             .canonicalize()
@@ -855,15 +858,22 @@ fn safe_join(project_path: &str, rel: &str) -> Result<PathBuf, String> {
         }
         return Ok(joined_canon);
     }
-    let parent = joined
-        .parent()
-        .ok_or_else(|| "Path has no parent directory".to_string())?;
-    if parent.exists() {
-        let parent_canon = parent
-            .canonicalize()
-            .map_err(|e| format!("Failed to resolve parent path: {e}"))?;
-        if !parent_canon.starts_with(&root_canon) {
-            return Err("Resolved parent escapes the project directory".to_string());
+    // For paths that don't exist yet, walk up to find the deepest
+    // existing ancestor and verify IT is within the canonical root.
+    let mut cursor = joined.clone();
+    loop {
+        if cursor.exists() {
+            let cursor_canon = cursor
+                .canonicalize()
+                .map_err(|e| format!("Failed to resolve ancestor path: {e}"))?;
+            if !cursor_canon.starts_with(&root_canon) {
+                return Err("Resolved parent escapes the project directory".to_string());
+            }
+            break;
+        }
+        match cursor.parent() {
+            Some(parent) => cursor = parent.to_path_buf(),
+            None => return Err("Path has no existing project ancestor".to_string()),
         }
     }
     Ok(joined)

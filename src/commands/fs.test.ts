@@ -90,12 +90,17 @@ describe("fs command path guards", () => {
     expect(mocks.invoke).toHaveBeenCalledTimes(2)
   })
 
-  it("does not clone single-caller listDirectory results", async () => {
-    const tree = [{ name: "wiki", path: "/tmp/project/wiki", is_dir: true }]
-    mocks.invoke.mockResolvedValueOnce(tree)
+  it("always returns a cloned listDirectory result to prevent mutation leaks", async () => {
+      const tree = [{ name: "wiki", path: "/tmp/project/wiki", is_dir: true }]
+      mocks.invoke.mockResolvedValueOnce(tree)
 
-    await expect(listDirectory("/tmp/project")).resolves.toBe(tree)
-  })
+      // Always clone so callers can never mutate the shared result.
+      // Single-caller correctness still holds: the structure equals the
+      // original, but identity comparison fails (defensive copy).
+      const result = await listDirectory("/tmp/project")
+      expect(result).toEqual(tree)
+      expect(result).not.toBe(tree)
+    })
 
   it("does not deduplicate listDirectory requests with different options", async () => {
     mocks.invoke.mockResolvedValue([])
