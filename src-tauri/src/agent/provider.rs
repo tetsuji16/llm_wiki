@@ -138,10 +138,7 @@ impl AgentLlmProvider for LlmClient {
 impl LlmClient {
     pub fn new(config: LlmConfig) -> Result<Self, String> {
         let is_local_endpoint = match config.provider.as_str() {
-            "ollama" => {
-                validate_local_model_url(&config.ollama_url)?;
-                true
-            }
+            "ollama" => is_local_model_url(&config.ollama_url),
             "custom" => is_local_model_url(&config.custom_endpoint),
             _ => false,
         };
@@ -870,17 +867,6 @@ fn build_ollama_url(base: &str) -> String {
     format!("{base}/v1/chat/completions")
 }
 
-fn validate_local_model_url(value: &str) -> Result<(), String> {
-    if is_local_model_url(value) {
-        Ok(())
-    } else {
-        Err(
-            "Ollama URL must target localhost, host.docker.internal, or a private/LAN IP address"
-                .to_string(),
-        )
-    }
-}
-
 fn is_local_model_url(value: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(value.trim()) else {
         return false;
@@ -1049,7 +1035,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_model_urls_exclude_public_destinations() {
+    fn recognizes_local_model_urls() {
         assert!(is_local_model_url("http://127.0.0.1:11434"));
         assert!(is_local_model_url("http://192.168.10.8:8000/v1"));
         assert!(is_local_model_url("http://host.docker.internal:11434"));
@@ -1059,10 +1045,10 @@ mod tests {
     }
 
     #[test]
-    fn ollama_config_rejects_public_model_urls() {
+    fn public_ollama_urls_remain_compatible() {
         let mut config = config("ollama");
         config.ollama_url = "https://ollama.com".to_string();
-        assert!(LlmClient::new(config).is_err());
+        assert!(LlmClient::new(config).is_ok());
     }
 
     fn config(provider: &str) -> LlmConfig {
