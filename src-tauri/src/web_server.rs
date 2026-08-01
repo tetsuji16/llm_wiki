@@ -279,6 +279,12 @@ pub async fn run() -> Result<(), String> {
         login_attempts: Arc::new(Mutex::new(HashMap::new())),
         client: reqwest::Client::builder()
             .timeout(Duration::from_secs(timeout))
+            // The web server's HTTP client is used exclusively for local LLM
+            // traffic. Never route prompt bodies through HTTP(S) proxy env vars.
+            .no_proxy()
+            // A local endpoint must not be able to redirect prompt-bearing
+            // requests to a public destination.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("build HTTP client: {e}"))?,
         events: tokio::sync::broadcast::channel(256).0,
@@ -1574,12 +1580,12 @@ async fn call_local_llm(
     if model.trim().is_empty() {
         return Err("Select an LLM model first".into());
     }
+    // Settings may originate from environment variables or a hand-edited JSON
+    // file, so validate again immediately before sending prompt content.
+    let base = normalize_http_url(&settings.llm_base_url)?;
     let url = format!(
         "{}/v1/chat/completions",
-        settings
-            .llm_base_url
-            .trim_end_matches('/')
-            .trim_end_matches("/v1")
+        base.trim_end_matches('/').trim_end_matches("/v1")
     );
     let mut builder = state.client.post(url).json(&json!({
         "model": model,
@@ -2036,7 +2042,34 @@ fn normalize_http_url(value: &str) -> Result<String, String> {
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err("LLM URL must be an absolute http:// or https:// URL".into());
     }
+    if !is_local_model_host(parsed.host_str().unwrap_or_default()) {
+        return Err(
+            "LLM URL must target localhost, host.docker.internal, or a private/LAN IP address"
+                .into(),
+        );
+    }
     Ok(trimmed.to_string())
+}
+
+fn is_local_model_host(host: &str) -> bool {
+    match host
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "localhost" | "host.docker.internal" => true,
+        value => value.parse::<IpAddr>().is_ok_and(is_private_or_local_ip),
+    }
+}
+
+fn is_private_or_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(value) => value.is_private() || value.is_loopback() || value.is_link_local(),
+        IpAddr::V6(value) => {
+            value.is_loopback() || value.is_unique_local() || value.is_unicast_link_local()
+        }
+    }
 }
 
 fn safe_slug(value: &str) -> String {
@@ -2137,6 +2170,16 @@ mod tests {
         assert!(valid_project_name("research-notes"));
         assert!(!valid_project_name("../escape"));
         assert!(!valid_project_name(".hidden"));
+    }
+
+    #[test]
+    fn local_llm_urls_reject_public_hosts() {
+        assert!(normalize_http_url("http://127.0.0.1:11434").is_ok());
+        assert!(normalize_http_url("http://192.168.1.50:11434").is_ok());
+        assert!(normalize_http_url("http://host.docker.internal:11434").is_ok());
+        assert!(normalize_http_url("https://api.openai.com/v1").is_err());
+        assert!(normalize_http_url("https://ollama.com").is_err());
+        assert!(normalize_http_url("http://8.8.8.8:11434").is_err());
     }
 
     #[test]

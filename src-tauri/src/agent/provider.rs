@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -136,8 +137,24 @@ impl AgentLlmProvider for LlmClient {
 
 impl LlmClient {
     pub fn new(config: LlmConfig) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        let is_local_endpoint = match config.provider.as_str() {
+            "ollama" => {
+                validate_local_model_url(&config.ollama_url)?;
+                true
+            }
+            "custom" => is_local_model_url(&config.custom_endpoint),
+            _ => false,
+        };
+        let mut builder =
+            reqwest::Client::builder().timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS));
+        if is_local_endpoint {
+            // Do not let HTTP(S)_PROXY route sensitive prompt data through a
+            // proxy when the configured model server is local or on the LAN.
+            builder = builder
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none());
+        }
+        let client = builder
             .build()
             .map_err(|err| format!("Failed to build LLM HTTP client: {err}"))?;
         Ok(Self { config, client })
@@ -853,6 +870,51 @@ fn build_ollama_url(base: &str) -> String {
     format!("{base}/v1/chat/completions")
 }
 
+fn validate_local_model_url(value: &str) -> Result<(), String> {
+    if is_local_model_url(value) {
+        Ok(())
+    } else {
+        Err(
+            "Ollama URL must target localhost, host.docker.internal, or a private/LAN IP address"
+                .to_string(),
+        )
+    }
+}
+
+fn is_local_model_url(value: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(value.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host_str() {
+        Some(host) => is_local_model_host(host),
+        None => false,
+    }
+}
+
+fn is_local_model_host(host: &str) -> bool {
+    match host
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "localhost" | "host.docker.internal" => true,
+        value => value.parse::<IpAddr>().is_ok_and(is_private_or_local_ip),
+    }
+}
+
+fn is_private_or_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(value) => value.is_private() || value.is_loopback() || value.is_link_local(),
+        IpAddr::V6(value) => {
+            value.is_loopback() || value.is_unique_local() || value.is_unicast_link_local()
+        }
+    }
+}
+
 fn build_custom_openai_url(config: &LlmConfig) -> String {
     let base = config.custom_endpoint.trim().trim_end_matches('/');
     if is_azure_endpoint(base) {
@@ -985,6 +1047,23 @@ fn url_encode_path_segment(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_model_urls_exclude_public_destinations() {
+        assert!(is_local_model_url("http://127.0.0.1:11434"));
+        assert!(is_local_model_url("http://192.168.10.8:8000/v1"));
+        assert!(is_local_model_url("http://host.docker.internal:11434"));
+        assert!(!is_local_model_url("https://api.openai.com/v1"));
+        assert!(!is_local_model_url("https://ollama.com"));
+        assert!(!is_local_model_url("http://1.1.1.1:11434"));
+    }
+
+    #[test]
+    fn ollama_config_rejects_public_model_urls() {
+        let mut config = config("ollama");
+        config.ollama_url = "https://ollama.com".to_string();
+        assert!(LlmClient::new(config).is_err());
+    }
 
     fn config(provider: &str) -> LlmConfig {
         LlmConfig {
